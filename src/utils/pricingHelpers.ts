@@ -1,9 +1,9 @@
 import type { PlatformPricingConfig } from '../types';
 
 export const DEFAULT_TRIP_PRICING_RATES = {
-  fuelPricePerLiterArs: 1100,
+  fuelPricePerLiterArs: 2324,
   fuelConsumptionLitersPer100Km: 8.5,
-  tollRatePerStationArs: 1500,
+  tollRatePerStationArs: 5500,
   tollIntervalKm: 130,
   vehicleDepreciationPerKmArs: 0,
   contingencyMarginRatio: 0.1,

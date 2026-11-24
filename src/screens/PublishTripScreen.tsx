@@ -691,13 +691,13 @@ export const PublishTripScreen: React.FC<PublishTripScreenProps> = ({
                           type="number"
                           step="100"
                           min="500"
-                          max="50000"
+                          max="500000"
                           value={pricePerSeat}
                           onChange={(e) => {
                             setHasManuallyEditedPrice(true);
                             setPricePerSeat(Number(e.target.value) || 0);
                           }}
-                          className="w-24 p-0 text-[18px] font-bold text-[#1A1A1A] tracking-tight border-0 focus:ring-0 focus:outline-none bg-transparent"
+                          className="w-28 p-0 text-[18px] font-bold text-[#1A1A1A] tracking-tight border-0 focus:ring-0 focus:outline-none bg-transparent"
                         />
                         <span className="text-[12px] text-[#6B7280] font-normal">
                           por pasajero
