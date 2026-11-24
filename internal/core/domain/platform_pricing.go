@@ -52,6 +52,11 @@ type PlatformPricingConfig struct {
 	LateCancelPassengerRefundBps   int64      `json:"late_cancel_passenger_refund_bps"`
 	LateCancelDriverCompBps        int64      `json:"late_cancel_driver_comp_bps"`
 	LateCancelPlatformRetentionBps int64      `json:"late_cancel_platform_retention_bps"`
+	FuelPricePerLiter              Money      `json:"fuel_price_per_liter"`
+	FuelConsumptionLitersPer100Km  float64    `json:"fuel_consumption_liters_per_100km"`
+	TollRatePerStation             Money      `json:"toll_rate_per_station"`
+	TollIntervalKm                 int        `json:"toll_interval_km"`
+	VehicleDepreciationPerKm       Money      `json:"vehicle_depreciation_per_km"`
 	IsActive                       bool       `json:"is_active"`
 	UpdatedBy                      *uuid.UUID `json:"updated_by,omitempty"`
 	CreatedAt                      time.Time  `json:"created_at"`
@@ -59,7 +64,8 @@ type PlatformPricingConfig struct {
 }
 
 // DefaultPlatformPricingConfig retorna la configuración estándar de monetización (15% service fee al pasajero,
-// retención del 100% del service fee en cancelaciones del pasajero, reparto 50/50 del monto base en cancelación tardía).
+// retención del 100% del service fee en cancelaciones del pasajero, reparto 50/50 del monto base en cancelación tardía)
+// junto con los parámetros base de cálculo de costos de viaje (nafta, peajes y desgaste por km).
 func DefaultPlatformPricingConfig() PlatformPricingConfig {
 	now := time.Now().UTC()
 	return PlatformPricingConfig{
@@ -73,6 +79,11 @@ func DefaultPlatformPricingConfig() PlatformPricingConfig {
 		LateCancelPassengerRefundBps:   DefaultLateCancelPassengerRefundBps,
 		LateCancelDriverCompBps:        DefaultLateCancelDriverCompBps,
 		LateCancelPlatformRetentionBps: DefaultLateCancelPlatformRetentionBps,
+		FuelPricePerLiter:              MoneyFromCents(DefaultFuelPricePerLiterCents, DefaultCurrency),
+		FuelConsumptionLitersPer100Km:  DefaultFuelConsumptionLitersPer100Km,
+		TollRatePerStation:             MoneyFromCents(DefaultTollRatePerStationCents, DefaultCurrency),
+		TollIntervalKm:                 DefaultTollIntervalKm,
+		VehicleDepreciationPerKm:       MoneyFromCents(DefaultVehicleDepreciationPerKmCents, DefaultCurrency),
 		IsActive:                       true,
 		CreatedAt:                      now,
 		UpdatedAt:                      now,
@@ -143,6 +154,53 @@ func (c *PlatformPricingConfig) Validate() error {
 			c.LateCancelPlatformRetentionBps,
 			BpsDenominator,
 		)
+	}
+
+	if c.FuelPricePerLiter.Amount <= 0 {
+		return fmt.Errorf("%w: fuel_price_per_liter debe ser mayor a 0", ErrInvalidPricingConfig)
+	}
+	if strings.TrimSpace(string(c.FuelPricePerLiter.Currency)) == "" {
+		c.FuelPricePerLiter.Currency = c.Currency
+	} else {
+		fuelCur, err := ParseCurrency(string(c.FuelPricePerLiter.Currency))
+		if err != nil || fuelCur != c.Currency {
+			return fmt.Errorf("%w: moneda de fuel_price_per_liter debe coincidir con %s", ErrInvalidPricingConfig, c.Currency)
+		}
+		c.FuelPricePerLiter.Currency = fuelCur
+	}
+
+	if c.FuelConsumptionLitersPer100Km <= 0 || c.FuelConsumptionLitersPer100Km > MaxFuelConsumptionLitersPer100Km {
+		return fmt.Errorf("%w: fuel_consumption_liters_per_100km debe estar entre 0 y %.1f", ErrInvalidPricingConfig, MaxFuelConsumptionLitersPer100Km)
+	}
+
+	if c.TollRatePerStation.Amount < 0 {
+		return fmt.Errorf("%w: toll_rate_per_station no puede ser negativo", ErrInvalidPricingConfig)
+	}
+	if strings.TrimSpace(string(c.TollRatePerStation.Currency)) == "" {
+		c.TollRatePerStation.Currency = c.Currency
+	} else {
+		tollCur, err := ParseCurrency(string(c.TollRatePerStation.Currency))
+		if err != nil || tollCur != c.Currency {
+			return fmt.Errorf("%w: moneda de toll_rate_per_station debe coincidir con %s", ErrInvalidPricingConfig, c.Currency)
+		}
+		c.TollRatePerStation.Currency = tollCur
+	}
+
+	if c.TollIntervalKm < MinTollIntervalKm {
+		return fmt.Errorf("%w: toll_interval_km debe ser al menos %d km", ErrInvalidPricingConfig, MinTollIntervalKm)
+	}
+
+	if c.VehicleDepreciationPerKm.Amount < 0 {
+		return fmt.Errorf("%w: vehicle_depreciation_per_km no puede ser negativo", ErrInvalidPricingConfig)
+	}
+	if strings.TrimSpace(string(c.VehicleDepreciationPerKm.Currency)) == "" {
+		c.VehicleDepreciationPerKm.Currency = c.Currency
+	} else {
+		depCur, err := ParseCurrency(string(c.VehicleDepreciationPerKm.Currency))
+		if err != nil || depCur != c.Currency {
+			return fmt.Errorf("%w: moneda de vehicle_depreciation_per_km debe coincidir con %s", ErrInvalidPricingConfig, c.Currency)
+		}
+		c.VehicleDepreciationPerKm.Currency = depCur
 	}
 
 	return nil

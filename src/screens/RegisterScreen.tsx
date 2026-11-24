@@ -156,11 +156,17 @@ export const RegisterScreen: React.FC<RegisterScreenProps> = ({
             {/* BEGIN: ProgressIndicator */}
             <section className="px-6 pt-1 pb-3 shrink-0" data-purpose="step-progress">
               <div className="flex justify-between items-center text-xs mb-2">
-                <span className="font-semibold text-[#00A896]">Paso 1 de 2</span>
+                <span className="font-semibold text-[#00A896]">
+                  Paso 1 de {role === 'DRIVER' ? 3 : 2}
+                </span>
                 <span className="text-gray-500 font-normal">Datos personales</span>
               </div>
               <div className="w-full h-1 bg-gray-200 rounded-full overflow-hidden">
-                <div className="w-1/2 h-full bg-[#00A896] rounded-full transition-all duration-300" />
+                <div
+                  className={`${
+                    role === 'DRIVER' ? 'w-1/3' : 'w-1/2'
+                  } h-full bg-[#00A896] rounded-full transition-all duration-300`}
+                />
               </div>
             </section>
             {/* END: ProgressIndicator */}

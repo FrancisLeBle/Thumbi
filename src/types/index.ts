@@ -57,6 +57,10 @@ export interface StoredTrip {
 export interface PublishTripPayload {
   origin: string;
   destination: string;
+  originLat?: number;
+  originLng?: number;
+  destinationLat?: number;
+  destinationLng?: number;
   date: string;
   time: string;
   price: number;
@@ -70,6 +74,10 @@ export interface PublishTripPayload {
 export interface CreateTripPayload {
   origin: string;
   destination: string;
+  originLat?: number;
+  originLng?: number;
+  destinationLat?: number;
+  destinationLng?: number;
   pricePerSeat: number;
   availableSeats: number;
   departureTime: string;
@@ -78,6 +86,10 @@ export interface CreateTripPayload {
 export interface SearchTripsParams {
   origin?: string;
   destination?: string;
+  originLat?: number;
+  originLng?: number;
+  destinationLat?: number;
+  destinationLng?: number;
   date?: string;
   seats?: number;
   filter?: 'cheapest' | 'earliest' | 'verified_only';

@@ -1,11 +1,12 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
+import { Loader2 } from 'lucide-react';
 import { WelcomeScreen } from './screens/WelcomeScreen';
 import { LoginScreen } from './screens/LoginScreen';
 import { RegisterScreen } from './screens/RegisterScreen';
 import { IdentityVerificationScreen } from './screens/IdentityVerificationScreen';
 import { HomeScreen, SearchQueryParams } from './screens/HomeScreen';
 import { SearchResultsScreen } from './screens/SearchResultsScreen';
-import { BookingScreen } from './screens/BookingScreen';
+import { BookingScreen, BookingTripDetails } from './screens/BookingScreen';
 import { PublishTripScreen } from './screens/PublishTripScreen';
 import { MyTripsScreen } from './screens/MyTripsScreen';
 import { ProfileScreen } from './screens/ProfileScreen';
@@ -14,10 +15,11 @@ import { SecurityPrivacyScreen } from './screens/SecurityPrivacyScreen';
 import { PaymentMethodsScreen } from './screens/PaymentMethodsScreen';
 import { NotificationsSettingsScreen } from './screens/NotificationsSettingsScreen';
 import { AddVehicleScreen } from './screens/AddVehicleScreen';
-import { Trip, Booking, TripSearchResult } from './types';
+import { Booking, TripSearchResult } from './types';
 import { UserProvider, useUser } from './context/UserContext';
 import { TripProvider } from './context/TripContext';
-import { ToastProvider } from './context/ToastContext';
+import { ToastProvider, useToast } from './context/ToastContext';
+import { hasValidAuthToken } from './services/apiClient';
 
 export type AppView =
   | 'home'
@@ -36,226 +38,420 @@ export type AppView =
   | 'notifications-settings'
   | 'add-vehicle';
 
+const PUBLIC_VIEWS: ReadonlySet<AppView> = new Set([
+  'welcome',
+  'login',
+  'register',
+  'identity-verification',
+]);
+
+function mapTripSearchResultToBookingDetails(result: TripSearchResult): BookingTripDetails {
+  return {
+    id: result.id,
+    driverId: result.driverId,
+    driverName: result.driverName,
+    driverRating: result.driverRating,
+    driverReviewsCount: result.driverReviewsCount,
+    driverVerified: result.driverVerified,
+    driverPhoneNumber: result.driverPhoneNumber,
+    carModel: result.carModel,
+    carColor: result.carColor,
+    durationMinutes: result.durationMinutes,
+    origin: result.origin,
+    destination: result.destination,
+    pricePerSeat: result.pricePerSeat,
+    availableSeats: result.availableSeats,
+    departureTime: result.departureTime,
+    status: result.status,
+  };
+}
+
 function AppContent() {
-  const { user, updateProfile } = useUser();
-  const [currentAppView, setCurrentAppView] = useState<AppView>('home');
+  const {
+    user,
+    isAuthenticated,
+    isAuthChecking,
+    updateProfile,
+    loginFromAuthResponse,
+    logout,
+  } = useUser();
+  const { showToast } = useToast();
+
+  const [currentAppView, setCurrentAppView] = useState<AppView>(() =>
+    hasValidAuthToken() ? 'home' : 'welcome'
+  );
+  const [pendingProtectedView, setPendingProtectedView] = useState<AppView | null>(null);
   const [searchParams, setSearchParams] = useState<SearchQueryParams>({
-    origin: 'Palermo, CABA',
-    destination: 'Pilar, Buenos Aires',
+    origin: 'Palermo (Plaza Italia)',
+    destination: 'Pilar (Km 50 / Palmas del Pilar)',
+    originLat: -34.5815,
+    originLng: -58.4208,
+    destinationLat: -34.4587,
+    destinationLng: -58.9142,
     date: '2026-09-17',
     seats: 1,
   });
-  const [selectedTrip, setSelectedTrip] = useState<Trip | null>(null);
+  const [selectedTrip, setSelectedTrip] = useState<BookingTripDetails | null>(null);
   const [isManagingCreatedTrip, setIsManagingCreatedTrip] = useState<boolean>(false);
+  const [isOnboardingFlow, setIsOnboardingFlow] = useState<boolean>(false);
+  const [addVehicleReturnView, setAddVehicleReturnView] = useState<AppView>('profile');
+
+  const hasActiveSession = isAuthenticated && hasValidAuthToken();
+
+  const redirectToLogin = useCallback(
+    (intendedView?: AppView, message?: string) => {
+      if (intendedView && !PUBLIC_VIEWS.has(intendedView)) {
+        setPendingProtectedView(intendedView);
+      }
+      setCurrentAppView('login');
+      showToast(
+        message || 'Inicia sesión para acceder a la búsqueda y publicación de viajes.',
+        'info'
+      );
+    },
+    [showToast]
+  );
+
+  const navigateTo = useCallback(
+    (targetView: AppView, authMessage?: string) => {
+      if (PUBLIC_VIEWS.has(targetView)) {
+        setCurrentAppView(targetView);
+        return;
+      }
+
+      if (!hasActiveSession) {
+        redirectToLogin(
+          targetView,
+          authMessage || 'Debes iniciar sesión antes de buscar o publicar viajes.'
+        );
+        return;
+      }
+
+      setCurrentAppView(targetView);
+    },
+    [hasActiveSession, redirectToLogin]
+  );
+
+  // Guarda reactiva: si el usuario pierde la sesión o intenta entrar a una vista protegida sin token,
+  // lo redirige automáticamente al inicio de sesión con un aviso claro.
+  useEffect(() => {
+    if (isAuthChecking) return;
+
+    if (!hasActiveSession && !PUBLIC_VIEWS.has(currentAppView)) {
+      setPendingProtectedView(currentAppView);
+      setCurrentAppView('login');
+      showToast(
+        'Inicia sesión para acceder a la búsqueda y publicación de viajes.',
+        'info'
+      );
+    }
+  }, [isAuthChecking, hasActiveSession, currentAppView, showToast]);
+
+  const handleLogout = useCallback(async () => {
+    await logout();
+    setPendingProtectedView(null);
+    setSelectedTrip(null);
+    setIsManagingCreatedTrip(false);
+    setIsOnboardingFlow(false);
+    setAddVehicleReturnView('profile');
+    setCurrentAppView('welcome');
+  }, [logout]);
+
+  if (isAuthChecking) {
+    return (
+      <div className="min-h-screen w-full bg-[#F8FAFC] text-[#1A1A1A] flex flex-col items-center justify-center font-sans">
+        <div className="flex flex-col items-center gap-3">
+          <Loader2 className="w-8 h-8 animate-spin text-[#00A896]" />
+          <p className="text-sm font-medium text-[#6B7280]">Verificando tu sesión...</p>
+        </div>
+      </div>
+    );
+  }
+
+  // Guarda de renderizado: evita renderizar vistas protegidas si no hay sesión activa válida
+  const effectiveView: AppView =
+    !hasActiveSession && !PUBLIC_VIEWS.has(currentAppView) ? 'login' : currentAppView;
 
   return (
     <div className="min-h-screen w-full bg-[#F8FAFC] text-[#1A1A1A] flex flex-col font-sans selection:bg-[#00A896] selection:text-white antialiased overflow-x-hidden">
       {/* Contenedor adaptativo: 100% full-screen en celulares, fluido y elegante en tablets y pantallas grandes */}
       <div className="w-full flex-1 flex flex-col items-center justify-start bg-[#F8FAFC]">
         <div className="w-full min-h-screen flex flex-col bg-[#F8FAFC]">
-          
-          {currentAppView === 'welcome' && (
+          {effectiveView === 'welcome' && (
             <WelcomeScreen
-              onLoginClick={() => setCurrentAppView('login')}
-              onRegisterClick={() => setCurrentAppView('register')}
-              onNavigateToLogin={() => setCurrentAppView('login')}
-              onNavigateToRegister={() => setCurrentAppView('register')}
+              onLoginClick={() => navigateTo('login')}
+              onRegisterClick={() => navigateTo('register')}
+              onNavigateToLogin={() => navigateTo('login')}
+              onNavigateToRegister={() => navigateTo('register')}
             />
           )}
 
-          {currentAppView === 'home' && (
+          {effectiveView === 'home' && hasActiveSession && (
             <HomeScreen
-              userName={user?.name ? user.name.split(' ')[0] : 'Sofía'}
+              userName={user?.name ? user.name.split(' ')[0] : 'Usuario'}
               isDriver={user?.role === 'DRIVER'}
               onSearch={(params) => {
+                if (!hasActiveSession) {
+                  redirectToLogin('home', 'Debes iniciar sesión antes de buscar viajes.');
+                  return;
+                }
                 setSearchParams(params);
-                setCurrentAppView('search-results');
+                navigateTo('search-results');
               }}
-              onNavigateToPublish={() => setCurrentAppView('publish')}
-              onNavigateToTrips={() => setCurrentAppView('trips')}
-              onNavigateToProfile={() => setCurrentAppView('profile')}
-              onLogout={() => setCurrentAppView('welcome')}
-              onLoginClick={() => setCurrentAppView('login')}
-              onRegisterClick={() => setCurrentAppView('register')}
+              onNavigateToPublish={() =>
+                navigateTo('publish', 'Debes iniciar sesión antes de publicar un viaje.')
+              }
+              onNavigateToTrips={() => navigateTo('trips')}
+              onNavigateToProfile={() => navigateTo('profile')}
+              onLogout={() => void handleLogout()}
+              onLoginClick={() => navigateTo('login')}
+              onRegisterClick={() => navigateTo('register')}
+              onRequireAuth={(msg) => redirectToLogin('home', msg)}
             />
           )}
 
-          {currentAppView === 'login' && (
+          {effectiveView === 'login' && (
             <LoginScreen
-              onNavigateToRegister={() => setCurrentAppView('register')}
-              onNavigateToWelcome={() => setCurrentAppView('home')}
+              onNavigateToRegister={() => navigateTo('register')}
+              onNavigateToWelcome={() => navigateTo('welcome')}
               onLoginSuccess={async (authData) => {
-                if (authData?.user) {
-                  await updateProfile({
-                    name: `${authData.user.firstName || ''} ${authData.user.lastName || ''}`.trim() || 'Sofía Martínez',
-                    email: authData.user.email,
-                    role: authData.user.role === 'DRIVER' ? 'DRIVER' : 'PASSENGER',
-                  });
-                }
-                setCurrentAppView('home');
+                await loginFromAuthResponse(authData);
+                const destination =
+                  pendingProtectedView && !PUBLIC_VIEWS.has(pendingProtectedView)
+                    ? pendingProtectedView
+                    : 'home';
+                setPendingProtectedView(null);
+                setCurrentAppView(destination);
               }}
             />
           )}
 
-          {currentAppView === 'register' && (
+          {effectiveView === 'register' && (
             <RegisterScreen
-              onNavigateToLogin={() => setCurrentAppView('login')}
-              onNavigateToWelcome={() => setCurrentAppView('home')}
+              onNavigateToLogin={() => navigateTo('login')}
+              onNavigateToWelcome={() => navigateTo('welcome')}
               onRegisterSuccess={async (authData) => {
-                if (authData?.user) {
-                  await updateProfile({
-                    name: `${authData.user.firstName || ''} ${authData.user.lastName || ''}`.trim() || 'Sofía Martínez',
-                    email: authData.user.email,
-                    role: authData.user.role === 'DRIVER' ? 'DRIVER' : 'PASSENGER',
-                  });
-                }
+                await loginFromAuthResponse(authData);
+                setIsOnboardingFlow(true);
                 setCurrentAppView('identity-verification');
               }}
             />
           )}
 
-          {currentAppView === 'identity-verification' && (
+          {effectiveView === 'identity-verification' && (
             <IdentityVerificationScreen
-              userEmail={user?.email || 'sofia.martinez@ejemplo.com'}
-              userName={user?.name || 'Sofía Martínez'}
-              onBack={() => setCurrentAppView('register')}
+              userEmail={user?.email || ''}
+              userName={user?.name || 'Usuario'}
+              totalSteps={isOnboardingFlow && user?.role === 'DRIVER' ? 3 : 2}
+              onBack={() => navigateTo('register')}
               onVerificationSuccess={() => {
-                setCurrentAppView('home');
+                if (isOnboardingFlow && user?.role === 'DRIVER') {
+                  setAddVehicleReturnView('identity-verification');
+                  navigateTo('add-vehicle');
+                  return;
+                }
+                setIsOnboardingFlow(false);
+                const destination =
+                  pendingProtectedView && !PUBLIC_VIEWS.has(pendingProtectedView)
+                    ? pendingProtectedView
+                    : 'home';
+                setPendingProtectedView(null);
+                navigateTo(destination);
               }}
               onSkip={() => {
-                setCurrentAppView('home');
+                setIsOnboardingFlow(false);
+                const destination =
+                  pendingProtectedView && !PUBLIC_VIEWS.has(pendingProtectedView)
+                    ? pendingProtectedView
+                    : 'home';
+                setPendingProtectedView(null);
+                navigateTo(destination);
               }}
             />
           )}
 
-          {currentAppView === 'search-results' && (
+          {effectiveView === 'search-results' && hasActiveSession && (
             <SearchResultsScreen
               initialOrigin={searchParams.origin}
               initialDestination={searchParams.destination}
+              initialOriginLat={searchParams.originLat}
+              initialOriginLng={searchParams.originLng}
+              initialDestinationLat={searchParams.destinationLat}
+              initialDestinationLng={searchParams.destinationLng}
               initialDate={searchParams.date}
               initialSeats={searchParams.seats}
-              onBackToHome={() => setCurrentAppView('home')}
+              onBackToHome={() => navigateTo('home')}
               onSelectTripToBook={(trip: TripSearchResult) => {
-                setSelectedTrip(trip as unknown as Trip);
-                setCurrentAppView('booking');
+                setSelectedTrip(mapTripSearchResultToBookingDetails(trip));
+                navigateTo('booking');
               }}
-              onNavigateToPublish={() => setCurrentAppView('publish')}
-              onNavigateToTrips={() => setCurrentAppView('trips')}
-              onNavigateToProfile={() => setCurrentAppView('profile')}
+              onNavigateToPublish={() =>
+                navigateTo('publish', 'Debes iniciar sesión antes de publicar un viaje.')
+              }
+              onNavigateToTrips={() => navigateTo('trips')}
+              onNavigateToProfile={() => navigateTo('profile')}
+              onRequireAuth={(msg) => redirectToLogin('search-results', msg)}
             />
           )}
 
-          {currentAppView === 'booking' && (
+          {effectiveView === 'booking' && hasActiveSession && (
             <BookingScreen
               trip={selectedTrip || undefined}
-              onBack={() => setCurrentAppView('search-results')}
-              onNavigateToTrips={() => setCurrentAppView('trips')}
-              onNavigateToHome={() => setCurrentAppView('home')}
+              onBack={() => navigateTo('search-results')}
+              onNavigateToTrips={() => navigateTo('trips')}
+              onNavigateToHome={() => navigateTo('home')}
               onBookingSuccess={(_newBooking: Booking) => {
-                setCurrentAppView('trips');
+                navigateTo('trips');
               }}
+              onRequireAuth={(msg) => redirectToLogin('booking', msg)}
             />
           )}
 
-          {currentAppView === 'publish' && (
-            <PublishTripScreen
-              onBack={() => setCurrentAppView('home')}
-              onNavigateToHome={() => setCurrentAppView('home')}
-              onNavigateToSearch={() => setCurrentAppView('home')}
-              onNavigateToTrips={() => setCurrentAppView('trips')}
-              onNavigateToProfile={() => setCurrentAppView('profile')}
-              userVehicle={
-                user?.vehicles?.[0]
-                  ? { model: `${user.vehicles[0].brand} ${user.vehicles[0].model}`, plate: user.vehicles[0].plate }
-                  : { model: 'Toyota Corolla', plate: 'AA 123 CD', color: 'Blanco' }
-              }
-              onTripCreated={() => {
-                setIsManagingCreatedTrip(true);
-                setCurrentAppView('trips');
-              }}
-            />
-          )}
+          {effectiveView === 'publish' && hasActiveSession && (() => {
+            const activeVehicle =
+              user?.vehicles?.find((v) => v.isActive) || user?.vehicles?.[0];
+            return (
+              <PublishTripScreen
+                onBack={() => navigateTo('home')}
+                onNavigateToHome={() => navigateTo('home')}
+                onNavigateToSearch={() =>
+                  navigateTo('home', 'Debes iniciar sesión antes de buscar viajes.')
+                }
+                onNavigateToTrips={() => navigateTo('trips')}
+                onNavigateToProfile={() => navigateTo('profile')}
+                onNavigateToAddVehicle={() => {
+                  setIsOnboardingFlow(false);
+                  setAddVehicleReturnView('publish');
+                  navigateTo('add-vehicle');
+                }}
+                onRequireAuth={(msg) => redirectToLogin('publish', msg)}
+                userVehicle={
+                  activeVehicle
+                    ? {
+                        model: `${activeVehicle.brand} ${activeVehicle.model}`,
+                        plate: activeVehicle.plate,
+                        color: activeVehicle.color,
+                      }
+                    : undefined
+                }
+                onTripCreated={() => {
+                  setIsManagingCreatedTrip(true);
+                  navigateTo('trips');
+                }}
+              />
+            );
+          })()}
 
-          {currentAppView === 'trips' && (
+          {effectiveView === 'trips' && hasActiveSession && (
             <MyTripsScreen
               initialManageTrip={isManagingCreatedTrip}
               onNavigateToHome={() => {
                 setIsManagingCreatedTrip(false);
-                setCurrentAppView('home');
+                navigateTo('home');
               }}
               onNavigateToSearch={() => {
                 setIsManagingCreatedTrip(false);
-                setCurrentAppView('search-results');
+                navigateTo('search-results');
               }}
               onNavigateToPublish={() => {
                 setIsManagingCreatedTrip(false);
-                setCurrentAppView('publish');
+                navigateTo('publish');
               }}
               onNavigateToProfile={() => {
                 setIsManagingCreatedTrip(false);
-                setCurrentAppView('profile');
+                navigateTo('profile');
               }}
+              onRequireAuth={(msg) => redirectToLogin('trips', msg)}
             />
           )}
 
-          {currentAppView === 'profile' && (
+          {effectiveView === 'profile' && hasActiveSession && (
             <ProfileScreen
-              userName={user?.name || 'Sofía Martínez'}
-              userEmail={user?.email || 'sofia.martinez@ejemplo.com'}
+              userName={user?.name || 'Usuario'}
+              userEmail={user?.email || ''}
               role={user?.role || 'PASSENGER'}
-              onNavigateToHome={() => setCurrentAppView('home')}
-              onNavigateToSearch={() => setCurrentAppView('search-results')}
-              onNavigateToPublish={() => setCurrentAppView('publish')}
-              onNavigateToTrips={() => setCurrentAppView('trips')}
-              onLogout={() => setCurrentAppView('welcome')}
-              onNavigateToWelcome={() => setCurrentAppView('welcome')}
+              onNavigateToHome={() => navigateTo('home')}
+              onNavigateToSearch={() => navigateTo('search-results')}
+              onNavigateToPublish={() => navigateTo('publish')}
+              onNavigateToTrips={() => navigateTo('trips')}
+              onLogout={() => void handleLogout()}
+              onNavigateToWelcome={() => void handleLogout()}
               onToggleRole={async () => {
                 const nextRole = user?.role === 'DRIVER' ? 'PASSENGER' : 'DRIVER';
                 await updateProfile({ role: nextRole });
               }}
-              onNavigateToHelpSupport={() => setCurrentAppView('help-support')}
-              onNavigateToSecurityPrivacy={() => setCurrentAppView('security-privacy')}
-              onNavigateToPaymentMethods={() => setCurrentAppView('payment-methods')}
-              onNavigateToNotifications={() => setCurrentAppView('notifications-settings')}
-              onNavigateToAddVehicle={() => setCurrentAppView('add-vehicle')}
-            />
-          )}
-
-          {currentAppView === 'help-support' && (
-            <HelpSupportScreen
-              onBack={() => setCurrentAppView('profile')}
-              onNavigateToTrips={() => setCurrentAppView('trips')}
-            />
-          )}
-
-          {currentAppView === 'security-privacy' && (
-            <SecurityPrivacyScreen
-              onBack={() => setCurrentAppView('profile')}
-              onLogout={() => setCurrentAppView('welcome')}
-            />
-          )}
-
-          {currentAppView === 'payment-methods' && (
-            <PaymentMethodsScreen
-              onBack={() => setCurrentAppView('profile')}
-            />
-          )}
-
-          {currentAppView === 'notifications-settings' && (
-            <NotificationsSettingsScreen
-              onBack={() => setCurrentAppView('profile')}
-            />
-          )}
-
-          {currentAppView === 'add-vehicle' && (
-            <AddVehicleScreen
-              onBack={() => setCurrentAppView('profile')}
-              onVehicleAdded={() => {
-                setCurrentAppView('profile');
+              onNavigateToHelpSupport={() => navigateTo('help-support')}
+              onNavigateToSecurityPrivacy={() => navigateTo('security-privacy')}
+              onNavigateToPaymentMethods={() => navigateTo('payment-methods')}
+              onNavigateToNotifications={() => navigateTo('notifications-settings')}
+              onNavigateToAddVehicle={() => {
+                setIsOnboardingFlow(false);
+                setAddVehicleReturnView('profile');
+                navigateTo('add-vehicle');
               }}
             />
           )}
 
+          {effectiveView === 'help-support' && hasActiveSession && (
+            <HelpSupportScreen
+              onBack={() => navigateTo('profile')}
+              onNavigateToTrips={() => navigateTo('trips')}
+            />
+          )}
+
+          {effectiveView === 'security-privacy' && hasActiveSession && (
+            <SecurityPrivacyScreen
+              onBack={() => navigateTo('profile')}
+              onLogout={() => void handleLogout()}
+            />
+          )}
+
+          {effectiveView === 'payment-methods' && hasActiveSession && (
+            <PaymentMethodsScreen onBack={() => navigateTo('profile')} />
+          )}
+
+          {effectiveView === 'notifications-settings' && hasActiveSession && (
+            <NotificationsSettingsScreen onBack={() => navigateTo('profile')} />
+          )}
+
+          {effectiveView === 'add-vehicle' && hasActiveSession && (
+            <AddVehicleScreen
+              isOnboarding={isOnboardingFlow}
+              onBack={() => {
+                if (isOnboardingFlow) {
+                  navigateTo('identity-verification');
+                } else {
+                  navigateTo(addVehicleReturnView);
+                }
+              }}
+              onVehicleAdded={() => {
+                if (isOnboardingFlow) {
+                  setIsOnboardingFlow(false);
+                  const destination =
+                    pendingProtectedView && !PUBLIC_VIEWS.has(pendingProtectedView)
+                      ? pendingProtectedView
+                      : 'home';
+                  setPendingProtectedView(null);
+                  navigateTo(destination);
+                  return;
+                }
+                navigateTo(addVehicleReturnView);
+              }}
+              onSkip={
+                isOnboardingFlow
+                  ? () => {
+                      setIsOnboardingFlow(false);
+                      const destination =
+                        pendingProtectedView && !PUBLIC_VIEWS.has(pendingProtectedView)
+                          ? pendingProtectedView
+                          : 'home';
+                      setPendingProtectedView(null);
+                      navigateTo(destination);
+                    }
+                  : undefined
+              }
+            />
+          )}
         </div>
       </div>
     </div>

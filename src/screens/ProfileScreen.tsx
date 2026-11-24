@@ -60,7 +60,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
   onNavigateToAddVehicle,
 }) => {
   // Consumimos el contexto global de usuario
-  const { user, setActiveVehicle, addVehicle, isLoading: isUserLoading } = useUserContext();
+  const { user, setActiveVehicle, addVehicle, logout, isLoading: isUserLoading } = useUserContext();
   const { showToast } = useToast();
 
   // Estados para modales de vehículo y configuración
@@ -68,11 +68,11 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
   const [activeConfigModal, setActiveConfigModal] = useState<ConfigModalType>(null);
   const [actionFeedback, setActionFeedback] = useState<string | null>(null);
 
-  // Estado del formulario de nuevo vehículo
-  const [newBrand, setNewBrand] = useState<string>('Toyota');
-  const [newModel, setNewModel] = useState<string>('Yaris');
-  const [newColor, setNewColor] = useState<string>('Gris Plata');
-  const [newPlate, setNewPlate] = useState<string>('AF 456 XY');
+  // Estado del formulario de nuevo vehículo (vacío por defecto)
+  const [newBrand, setNewBrand] = useState<string>('');
+  const [newModel, setNewModel] = useState<string>('');
+  const [newColor, setNewColor] = useState<string>('');
+  const [newPlate, setNewPlate] = useState<string>('');
 
   // Estados interactivos para las configuraciones
   const [pushEnabled, setPushEnabled] = useState<boolean>(true);
@@ -81,7 +81,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
 
   // Cálculo de iniciales del nombre (ej. "Juan Francisco Lorusso" -> "JF")
   const getInitials = (name: string): string => {
-    if (!name) return 'JF';
+    if (!name) return 'US';
     const parts = name.trim().split(/\s+/);
     if (parts.length >= 2) {
       return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
@@ -89,29 +89,31 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
     return parts[0].slice(0, 2).toUpperCase();
   };
 
-  const displayName = user.name || propUserName || 'Juan Francisco Lorusso';
-  const displayRating = typeof user.rating === 'number' ? user.rating.toFixed(1) : '4.9';
-  const displayReviews = user.reviewsCount ?? 38;
-  const isKycVerified = user.isVerified ?? true;
+  const displayName = user.name || propUserName || 'Usuario';
+  const displayReviews = user.reviewsCount ?? 0;
+  const displayRating =
+    typeof user.rating === 'number' && user.rating > 0 ? user.rating.toFixed(1) : 'Nuevo';
+  const isKycVerified = user.isVerified ?? false;
   const initials = getInitials(displayName);
 
   // Acción de agregar vehículo
   const handleAddVehicleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newBrand || !newModel || !newPlate) return;
+    if (!newBrand.trim() || !newModel.trim() || !newPlate.trim()) return;
 
     try {
       await addVehicle({
-        brand: newBrand,
-        model: newModel,
-        color: newColor,
-        plate: newPlate.toUpperCase(),
+        brand: newBrand.trim(),
+        model: newModel.trim(),
+        color: newColor.trim() || 'Blanco',
+        plate: newPlate.trim().toUpperCase(),
         isActive: true,
       });
 
       setIsAddVehicleOpen(false);
-      setNewBrand('Toyota');
+      setNewBrand('');
       setNewModel('');
+      setNewColor('');
       setNewPlate('');
       showFeedbackToast('Vehículo registrado y activado con éxito');
     } catch {
@@ -129,13 +131,15 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
     }
   };
 
-  // Cierre de sesión con authService.logout() y redirección a WelcomeScreen
-  const handleLogoutClick = () => {
-    authService.logout();
-    if (onNavigateToWelcome) {
-      onNavigateToWelcome();
-    } else if (onLogout) {
+  // Cierre de sesión sincronizado con UserContext y redirección a WelcomeScreen
+  const handleLogoutClick = async () => {
+    await logout();
+    if (onLogout) {
       onLogout();
+    } else if (onNavigateToWelcome) {
+      onNavigateToWelcome();
+    } else {
+      await authService.logout();
     }
   };
 
@@ -679,30 +683,14 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
 
               {activeConfigModal === 'payments' && (
                 <div className="space-y-3">
-                  <div className="p-3 rounded-xl bg-gray-50 border border-gray-100 flex items-center justify-between">
-                    <div className="flex items-center space-x-3">
-                      <div className="w-8 h-8 rounded-lg bg-sky-100 text-sky-600 flex items-center justify-center font-bold text-xs">
-                        MP
-                      </div>
-                      <div>
-                        <p className="text-xs font-semibold text-gray-800">Mercado Pago (CVU)</p>
-                        <p className="text-[11px] text-gray-500 font-mono">00000031000123456789</p>
-                      </div>
-                    </div>
-                    <span className="text-[11px] font-semibold text-[#00A896] bg-[#E6F7F5] px-2 py-0.5 rounded">
-                      Principal
-                    </span>
-                  </div>
-
-                  <div className="p-3 rounded-xl bg-gray-50 border border-gray-100 flex items-center justify-between">
-                    <div className="flex items-center space-x-3">
-                      <CreditCard className="w-7 h-7 text-gray-400" />
-                      <div>
-                        <p className="text-xs font-semibold text-gray-800">Tarjeta Visa Débito</p>
-                        <p className="text-[11px] text-gray-500 font-mono">•••• 4589</p>
-                      </div>
-                    </div>
-                    <span className="text-[11px] text-gray-500">Vence 08/28</span>
+                  <div className="p-4 rounded-xl bg-gray-50 border border-gray-100 text-center space-y-1">
+                    <CreditCard className="w-6 h-6 text-gray-300 mx-auto" />
+                    <p className="text-xs font-semibold text-gray-700">
+                      No tienes métodos de pago ni cuentas de cobro vinculadas aún.
+                    </p>
+                    <p className="text-[11px] text-gray-500">
+                      Agrega una tarjeta o CBU/CVU desde la sección Métodos de pago y cobro.
+                    </p>
                   </div>
 
                   <div className="p-3 rounded-xl bg-[#E6F7F5] border border-[#BCEEE6] text-xs text-[#028090]">

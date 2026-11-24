@@ -56,6 +56,11 @@ export interface PlatformPricingConfig {
   late_cancel_driver_comp_percent: number;
   late_cancel_platform_retention_bps: number;
   late_cancel_platform_retention_percent: number;
+  fuel_price_per_liter?: MoneyAmount;
+  fuel_consumption_liters_per_100km?: number;
+  toll_rate_per_station?: MoneyAmount;
+  toll_interval_km?: number;
+  vehicle_depreciation_per_km?: MoneyAmount;
   is_active: boolean;
   updated_by?: string;
   updated_at: string;

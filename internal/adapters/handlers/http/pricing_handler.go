@@ -50,9 +50,17 @@ type UpdatePricingConfigRequest struct {
 	LateCancelDriverCompPercent        *float64 `json:"late_cancel_driver_comp_percent"`
 	LateCancelPlatformRetentionBps     *int64   `json:"late_cancel_platform_retention_bps"`
 	LateCancelPlatformRetentionPercent *float64 `json:"late_cancel_platform_retention_percent"`
+	FuelPricePerLiterCents             *int64   `json:"fuel_price_per_liter_cents"`
+	FuelPricePerLiter                  *float64 `json:"fuel_price_per_liter"`
+	FuelConsumptionLitersPer100Km      *float64 `json:"fuel_consumption_liters_per_100km"`
+	TollRatePerStationCents            *int64   `json:"toll_rate_per_station_cents"`
+	TollRatePerStation                 *float64 `json:"toll_rate_per_station"`
+	TollIntervalKm                     *int     `json:"toll_interval_km"`
+	VehicleDepreciationPerKmCents      *int64   `json:"vehicle_depreciation_per_km_cents"`
+	VehicleDepreciationPerKm           *float64 `json:"vehicle_depreciation_per_km"`
 }
 
-// PlatformPricingConfigResponse DTO HTTP con la configuración vigente de comisiones y retenciones.
+// PlatformPricingConfigResponse DTO HTTP con la configuración vigente de comisiones, retenciones y costos operativos.
 type PlatformPricingConfigResponse struct {
 	ID                                 uuid.UUID       `json:"id"`
 	Currency                           domain.Currency `json:"currency"`
@@ -70,6 +78,11 @@ type PlatformPricingConfigResponse struct {
 	LateCancelDriverCompPercent        float64         `json:"late_cancel_driver_comp_percent"`
 	LateCancelPlatformRetentionBps     int64           `json:"late_cancel_platform_retention_bps"`
 	LateCancelPlatformRetentionPercent float64         `json:"late_cancel_platform_retention_percent"`
+	FuelPricePerLiter                  domain.Money    `json:"fuel_price_per_liter"`
+	FuelConsumptionLitersPer100Km      float64         `json:"fuel_consumption_liters_per_100km"`
+	TollRatePerStation                 domain.Money    `json:"toll_rate_per_station"`
+	TollIntervalKm                     int             `json:"toll_interval_km"`
+	VehicleDepreciationPerKm           domain.Money    `json:"vehicle_depreciation_per_km"`
 	IsActive                           bool            `json:"is_active"`
 	UpdatedBy                          *uuid.UUID      `json:"updated_by,omitempty"`
 	UpdatedAt                          string          `json:"updated_at"`
@@ -111,6 +124,11 @@ func toPlatformPricingConfigResponse(dto *ports.PlatformPricingConfigDTO) *Platf
 		LateCancelDriverCompPercent:        dto.LateCancelDriverCompPercent,
 		LateCancelPlatformRetentionBps:     dto.LateCancelPlatformRetentionBps,
 		LateCancelPlatformRetentionPercent: dto.LateCancelPlatformRetentionPercent,
+		FuelPricePerLiter:                  dto.FuelPricePerLiter,
+		FuelConsumptionLitersPer100Km:      dto.FuelConsumptionLitersPer100Km,
+		TollRatePerStation:                 dto.TollRatePerStation,
+		TollIntervalKm:                     dto.TollIntervalKm,
+		VehicleDepreciationPerKm:           dto.VehicleDepreciationPerKm,
 		IsActive:                           dto.IsActive,
 		UpdatedBy:                          dto.UpdatedBy,
 		UpdatedAt:                          dto.UpdatedAt,
@@ -269,6 +287,24 @@ func (h *PricingHandler) UpdatePricingConfig(c *gin.Context) {
 		return
 	}
 
+	fuelPriceCents, ok := resolveFixedFeeCentsParam(req.FuelPricePerLiterCents, req.FuelPricePerLiter)
+	if !ok {
+		RespondBadRequest(c, "fuel_price_per_liter_cents y fuel_price_per_liter son inconsistentes o inválidos", "INVALID_PRICING_CONFIG")
+		return
+	}
+
+	tollRateCents, ok := resolveFixedFeeCentsParam(req.TollRatePerStationCents, req.TollRatePerStation)
+	if !ok {
+		RespondBadRequest(c, "toll_rate_per_station_cents y toll_rate_per_station son inconsistentes o inválidos", "INVALID_PRICING_CONFIG")
+		return
+	}
+
+	depreciationCents, ok := resolveFixedFeeCentsParam(req.VehicleDepreciationPerKmCents, req.VehicleDepreciationPerKm)
+	if !ok {
+		RespondBadRequest(c, "vehicle_depreciation_per_km_cents y vehicle_depreciation_per_km son inconsistentes o inválidos", "INVALID_PRICING_CONFIG")
+		return
+	}
+
 	dto, err := h.pricingService.UpdatePricingConfig(c.Request.Context(), ports.UpdatePlatformPricingConfigInput{
 		AdminID:                        adminID,
 		Currency:                       currencyPtr,
@@ -280,6 +316,11 @@ func (h *PricingHandler) UpdatePricingConfig(c *gin.Context) {
 		LateCancelPassengerRefundBps:   latePassRefundBps,
 		LateCancelDriverCompBps:        lateDriverCompBps,
 		LateCancelPlatformRetentionBps: latePlatRetBps,
+		FuelPricePerLiterAmount:        fuelPriceCents,
+		FuelConsumptionLitersPer100Km:  req.FuelConsumptionLitersPer100Km,
+		TollRatePerStationAmount:       tollRateCents,
+		TollIntervalKm:                 req.TollIntervalKm,
+		VehicleDepreciationPerKmAmount: depreciationCents,
 	})
 	if err != nil {
 		respondError(c, err)

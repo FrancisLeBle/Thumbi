@@ -1,10 +1,13 @@
 import React, { useState, useRef } from 'react';
 import { Loader2, Check, Camera, RefreshCw } from 'lucide-react';
 import { Toast } from '../components/Toast';
+import { useUserContext } from '../context/UserContext';
+import { userService } from '../services/userService';
 
 export interface IdentityVerificationScreenProps {
   userEmail?: string;
   userName?: string;
+  totalSteps?: 2 | 3;
   onVerificationSuccess: () => void;
   onBack?: () => void;
   onSkip?: () => void;
@@ -13,10 +16,12 @@ export interface IdentityVerificationScreenProps {
 export const IdentityVerificationScreen: React.FC<IdentityVerificationScreenProps> = ({
   userEmail = 'sofia.martinez@ejemplo.com',
   userName = 'Sofía',
+  totalSteps = 2,
   onVerificationSuccess,
   onBack,
   onSkip,
 }) => {
+  const { refreshProfile } = useUserContext();
   const [frontFile, setFrontFile] = useState<File | null>(null);
   const [frontPreview, setFrontPreview] = useState<string | null>(null);
   const [backFile, setBackFile] = useState<File | null>(null);
@@ -89,8 +94,12 @@ export const IdentityVerificationScreen: React.FC<IdentityVerificationScreenProp
     setIsVerifying(true);
 
     try {
-      // Simulación de procesamiento OCR, validación biométrica con Renaper / servicio de verificación
-      await new Promise((resolve) => setTimeout(resolve, 1500));
+      // Procesamiento OCR / verificación KYC en backend
+      await Promise.all([
+        userService.verifyIdentityApi(),
+        new Promise((resolve) => setTimeout(resolve, 900)),
+      ]);
+      await refreshProfile().catch(() => {});
 
       setToast({
         message: '¡Identidad verificada exitosamente! Tu cuenta ha sido activada.',
@@ -170,13 +179,17 @@ export const IdentityVerificationScreen: React.FC<IdentityVerificationScreenProp
 
             {/* Step Indicator & Category Labels */}
             <div className="flex items-center justify-between text-[13px] mt-3 mb-2">
-              <span className="text-[#00A896] font-semibold">Paso 2 de 2</span>
+              <span className="text-[#00A896] font-semibold">Paso 2 de {totalSteps}</span>
               <span className="text-gray-500 font-normal">Verificación de identidad</span>
             </div>
 
-            {/* Linear Progress Bar: 100% Completed on Step 2 */}
+            {/* Linear Progress Bar */}
             <div className="w-full h-1 bg-gray-200 rounded-full overflow-hidden">
-              <div className="h-full bg-[#00A896] w-full rounded-full transition-all duration-300" />
+              <div
+                className={`h-full bg-[#00A896] ${
+                  totalSteps === 3 ? 'w-2/3' : 'w-full'
+                } rounded-full transition-all duration-300`}
+              />
             </div>
           </section>
           {/* END: NavigationAndProgress */}
@@ -357,6 +370,8 @@ export const IdentityVerificationScreen: React.FC<IdentityVerificationScreenProp
                 <Loader2 className="w-5 h-5 animate-spin" />
                 <span>Validando identidad...</span>
               </span>
+            ) : totalSteps === 3 ? (
+              'Validar y Continuar'
             ) : (
               'Validar e Iniciar Sesión'
             )}

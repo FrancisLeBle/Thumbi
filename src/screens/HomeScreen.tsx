@@ -1,23 +1,34 @@
-import React, { useState } from 'react';
+import React, { useContext, useState } from 'react';
 import {
   Bell,
   Calendar,
   Users,
   Search,
-  MapPin,
   Car,
   User,
   PlusCircle,
-  Briefcase,
   ChevronDown,
   Loader2,
 } from 'lucide-react';
 import { tripService } from '../services/tripService';
+import { ApiClientError, hasValidAuthToken } from '../services/apiClient';
+import { UserContext } from '../context/UserContext';
+import { getErrorMessage } from '../utils/errorHelpers';
 import { Toast } from '../components/Toast';
+import { LocationAutocomplete } from '../components/LocationAutocomplete';
+import {
+  LocationOption,
+  findCatalogLocation,
+  isSameLocation,
+} from '../services/locationService';
 
 export interface SearchQueryParams {
   origin: string;
   destination: string;
+  originLat: number;
+  originLng: number;
+  destinationLat: number;
+  destinationLng: number;
   date: string;
   seats: number;
 }
@@ -32,19 +43,27 @@ export interface HomeScreenProps {
   onLogout?: () => void;
   onLoginClick?: () => void;
   onRegisterClick?: () => void;
+  onRequireAuth?: (message?: string) => void;
 }
 
 export const HomeScreen: React.FC<HomeScreenProps> = ({
   userName = 'Sofía',
-  isDriver = false,
   onSearch,
   onNavigateToPublish,
   onNavigateToTrips,
   onNavigateToProfile,
-  onLogout,
+  onLoginClick,
+  onRequireAuth,
 }) => {
-  const [origin, setOrigin] = useState<string>('Palermo, CABA');
-  const [destination, setDestination] = useState<string>('Pilar, Buenos Aires');
+  const userCtx = useContext(UserContext);
+  const [originLocation, setOriginLocation] = useState<LocationOption | null>(() =>
+    findCatalogLocation('caba-palermo-plaza-italia')
+  );
+  const [destinationLocation, setDestinationLocation] = useState<LocationOption | null>(() =>
+    findCatalogLocation('gba-pilar-palmas')
+  );
+  const [originError, setOriginError] = useState<string | null>(null);
+  const [destinationError, setDestinationError] = useState<string | null>(null);
   const [date, setDate] = useState<string>('2026-09-17');
   const [seats, setSeats] = useState<number>(1);
   const [isLoading, setIsLoading] = useState<boolean>(false);
@@ -56,6 +75,22 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
     type: 'error' | 'success';
   } | null>(null);
 
+  const hasActiveAuth = (userCtx ? userCtx.isAuthenticated : true) && hasValidAuthToken();
+  const hasSameLocationError = isSameLocation(originLocation, destinationLocation);
+  const effectiveDestinationError =
+    destinationError ||
+    (hasSameLocationError ? 'El origen y el destino no pueden ser la misma ubicación.' : null);
+  const canSubmitSearch = Boolean(originLocation && destinationLocation && !hasSameLocationError);
+
+  const redirectToLogin = (message: string) => {
+    setToast({ message, type: 'error' });
+    if (onRequireAuth) {
+      onRequireAuth(message);
+    } else if (onLoginClick) {
+      onLoginClick();
+    }
+  };
+
   // Iniciales del usuario
   const initials = userName
     .split(' ')
@@ -64,10 +99,18 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
     .substring(0, 2)
     .toUpperCase() || 'SF';
 
-  // Autocompletado de rutas frecuentes
-  const handleFrequentRouteClick = (orig: string, dest: string, label: string) => {
-    setOrigin(orig);
-    setDestination(dest);
+  // Autocompletado de rutas frecuentes con coordenadas reales del catálogo
+  const handleFrequentRouteClick = (origId: string, destId: string, label: string) => {
+    const orig = findCatalogLocation(origId);
+    const dest = findCatalogLocation(destId);
+    if (orig) {
+      setOriginLocation(orig);
+      setOriginError(null);
+    }
+    if (dest) {
+      setDestinationLocation(dest);
+      setDestinationError(null);
+    }
     setToast({
       message: `Ruta frecuente seleccionada: ${label}`,
       type: 'success',
@@ -78,9 +121,30 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
     e.preventDefault();
     if (isLoading) return;
 
-    if (!origin.trim() || !destination.trim()) {
+    if (!hasActiveAuth) {
+      redirectToLogin('Debes iniciar sesión antes de buscar viajes.');
+      return;
+    }
+
+    if (!originLocation) {
+      setOriginError('Seleccioná una ciudad o punto de la lista.');
+    }
+    if (!destinationLocation) {
+      setDestinationError('Seleccioná una ciudad o punto de la lista.');
+    }
+
+    if (!originLocation || !destinationLocation) {
       setToast({
-        message: 'Por favor ingresa un origen y destino para buscar.',
+        message: 'Seleccioná un origen y un destino válidos de la lista.',
+        type: 'error',
+      });
+      return;
+    }
+
+    if (isSameLocation(originLocation, destinationLocation)) {
+      setDestinationError('El origen y el destino no pueden ser la misma ubicación.');
+      setToast({
+        message: 'El origen y el destino deben ser lugares diferentes.',
         type: 'error',
       });
       return;
@@ -89,32 +153,47 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
     setIsLoading(true);
 
     try {
-      // Invocamos la búsqueda en el servicio para sincronizar resultados
+      // Invocamos la búsqueda en el servicio enviando las coordenadas seleccionadas
       await tripService.searchTrips({
-        origin: origin.trim(),
-        destination: destination.trim(),
+        origin: originLocation.label,
+        destination: destinationLocation.label,
+        originLat: originLocation.lat,
+        originLng: originLocation.lng,
+        destinationLat: destinationLocation.lat,
+        destinationLng: destinationLocation.lng,
         date,
         seats,
       });
 
       if (onSearch) {
         onSearch({
-          origin: origin.trim(),
-          destination: destination.trim(),
+          origin: originLocation.label,
+          destination: destinationLocation.label,
+          originLat: originLocation.lat,
+          originLng: originLocation.lng,
+          destinationLat: destinationLocation.lat,
+          destinationLng: destinationLocation.lng,
           date,
           seats,
         });
       }
-    } catch {
-      // Si ocurre un error de red se procede de todas formas a la vista con filtros
-      if (onSearch) {
-        onSearch({
-          origin: origin.trim(),
-          destination: destination.trim(),
-          date,
-          seats,
-        });
+    } catch (err: unknown) {
+      if (err instanceof ApiClientError && (err.code === 'UNAUTHORIZED' || err.status === 401 || err.status === 403)) {
+        redirectToLogin(getErrorMessage(err.code, err.message));
+        return;
       }
+
+      const errorMsg =
+        err instanceof ApiClientError
+          ? getErrorMessage(err.code, err.message)
+          : err instanceof Error
+            ? err.message
+            : 'No se pudo completar la búsqueda. Inténtalo nuevamente.';
+
+      setToast({
+        message: errorMsg,
+        type: 'error',
+      });
     } finally {
       setIsLoading(false);
     }
@@ -181,40 +260,34 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
           >
             <form onSubmit={handleSearchSubmit} className="space-y-3.5">
               {/* Field: Origen */}
-              <div className="space-y-1">
-                <label className="text-xs font-semibold text-gray-500 tracking-wide ml-0.5 block">
-                  Origen
-                </label>
-                <div className="flex items-center bg-[#F7F9FA] rounded-xl px-3.5 py-3 border border-transparent focus-within:border-[#00A896] focus-within:bg-white transition-all">
-                  <div className="w-4 h-4 rounded-full border-2 border-[#00A896] mr-3 shrink-0" />
-                  <input
-                    aria-label="Origen del viaje"
-                    className="w-full bg-transparent border-0 p-0 text-sm font-medium text-gray-800 placeholder-gray-400 focus:outline-none"
-                    placeholder="Ej: Palermo, CABA"
-                    type="text"
-                    value={origin}
-                    onChange={(e) => setOrigin(e.target.value)}
-                  />
-                </div>
-              </div>
+              <LocationAutocomplete
+                id="home-origin-autocomplete"
+                label="Origen"
+                aria-label="Origen del viaje"
+                placeholder="Ej: Palermo, CABA"
+                iconType="origin"
+                value={originLocation}
+                onChange={(loc) => {
+                  setOriginLocation(loc);
+                  setOriginError(null);
+                }}
+                error={originError}
+              />
 
               {/* Field: Destino */}
-              <div className="space-y-1">
-                <label className="text-xs font-semibold text-gray-500 tracking-wide ml-0.5 block">
-                  Destino
-                </label>
-                <div className="flex items-center bg-[#F7F9FA] rounded-xl px-3.5 py-3 border border-transparent focus-within:border-[#00A896] focus-within:bg-white transition-all">
-                  <MapPin className="w-4 h-4 text-[#00A896] mr-3 shrink-0" />
-                  <input
-                    aria-label="Destino del viaje"
-                    className="w-full bg-transparent border-0 p-0 text-sm font-medium text-gray-800 placeholder-gray-400 focus:outline-none"
-                    placeholder="Ej: Pilar, Buenos Aires"
-                    type="text"
-                    value={destination}
-                    onChange={(e) => setDestination(e.target.value)}
-                  />
-                </div>
-              </div>
+              <LocationAutocomplete
+                id="home-destination-autocomplete"
+                label="Destino"
+                aria-label="Destino del viaje"
+                placeholder="Ej: Pilar, Buenos Aires"
+                iconType="destination"
+                value={destinationLocation}
+                onChange={(loc) => {
+                  setDestinationLocation(loc);
+                  setDestinationError(null);
+                }}
+                error={effectiveDestinationError}
+              />
 
               {/* 2 Columns Grid: Fecha & Asientos */}
               <div className="grid grid-cols-2 gap-3 pt-0.5">
@@ -337,8 +410,8 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                 <button
                   id="search-trips-submit-btn"
                   type="submit"
-                  disabled={isLoading}
-                  className="w-full bg-[#00A896] hover:bg-[#009081] active:scale-[0.99] text-white font-semibold text-[15px] py-3.5 rounded-xl shadow-[0px_4px_12px_rgba(0,168,150,0.25)] transition-all duration-150 flex items-center justify-center cursor-pointer disabled:opacity-60"
+                  disabled={isLoading || !canSubmitSearch}
+                  className="w-full bg-[#00A896] hover:bg-[#009081] active:scale-[0.99] text-white font-semibold text-[15px] py-3.5 rounded-xl shadow-[0px_4px_12px_rgba(0,168,150,0.25)] transition-all duration-150 flex items-center justify-center cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   {isLoading ? (
                     <span className="flex items-center gap-2">
@@ -370,8 +443,8 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                 type="button"
                 onClick={() =>
                   handleFrequentRouteClick(
-                    'Palermo (Plaza Italia)',
-                    'Pilar (Parque Industrial)',
+                    'caba-palermo-plaza-italia',
+                    'gba-pilar-parque-industrial',
                     'Casa → Trabajo'
                   )
                 }
@@ -396,8 +469,8 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                 type="button"
                 onClick={() =>
                   handleFrequentRouteClick(
-                    'Microcentro (Catalinas)',
-                    'Ciudad Universitaria',
+                    'caba-microcentro-catalinas',
+                    'caba-ciudad-universitaria',
                     'Trabajo → Univ.'
                   )
                 }
@@ -421,7 +494,11 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
               <button
                 type="button"
                 onClick={() =>
-                  handleFrequentRouteClick('Palermo', 'Belgrano (Cabildo)', 'Casa → Gym')
+                  handleFrequentRouteClick(
+                    'caba-palermo-plaza-italia',
+                    'caba-belgrano-cabildo',
+                    'Casa → Gym'
+                  )
                 }
                 className="shrink-0 bg-white border border-gray-200/80 hover:border-[#00A896] px-3.5 py-2.5 rounded-xl flex items-center space-x-2 shadow-xs active:scale-95 transition-all cursor-pointer group"
               >
@@ -452,7 +529,13 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
             {/* Tab 1: Buscar (Active) */}
             <button
               type="button"
-              onClick={() => setActiveTab('search')}
+              onClick={() => {
+                if (!hasActiveAuth) {
+                  redirectToLogin('Debes iniciar sesión antes de buscar viajes.');
+                  return;
+                }
+                setActiveTab('search');
+              }}
               className="flex flex-col items-center group cursor-pointer focus:outline-none"
             >
               <div className="relative py-1">
@@ -475,6 +558,10 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
             <button
               type="button"
               onClick={() => {
+                if (!hasActiveAuth) {
+                  redirectToLogin('Debes iniciar sesión para ver tus viajes.');
+                  return;
+                }
                 setActiveTab('trips');
                 if (onNavigateToTrips) onNavigateToTrips();
               }}
@@ -500,6 +587,10 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
             <button
               type="button"
               onClick={() => {
+                if (!hasActiveAuth) {
+                  redirectToLogin('Debes iniciar sesión antes de publicar un viaje.');
+                  return;
+                }
                 setActiveTab('publish');
                 if (onNavigateToPublish) onNavigateToPublish();
               }}
@@ -525,6 +616,10 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
             <button
               type="button"
               onClick={() => {
+                if (!hasActiveAuth) {
+                  redirectToLogin('Debes iniciar sesión para acceder a tu perfil.');
+                  return;
+                }
                 setActiveTab('profile');
                 if (onNavigateToProfile) onNavigateToProfile();
               }}

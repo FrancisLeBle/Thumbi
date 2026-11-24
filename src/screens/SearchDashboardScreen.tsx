@@ -1,20 +1,20 @@
-import React, { useState } from 'react';
+import React, { useContext, useState } from 'react';
 import {
   MapPin,
   Calendar,
   Users,
   Search,
-  PlusCircle,
   ShieldCheck,
   ChevronRight,
-  Clock,
   Sparkles,
-  ArrowRight,
   Car,
   Bell,
   CheckCircle2,
 } from 'lucide-react';
 import { BottomNav, BottomNavTab } from '../components/BottomNav';
+import { UserContext } from '../context/UserContext';
+import { useToast } from '../context/ToastContext';
+import { hasValidAuthToken } from '../services/apiClient';
 
 export interface SearchQueryParams {
   origin: string;
@@ -31,6 +31,7 @@ export interface SearchDashboardScreenProps {
   onNavigateToTrips: () => void;
   onNavigateToProfile: () => void;
   onLogout?: () => void;
+  onRequireAuth?: (message?: string) => void;
 }
 
 export const SearchDashboardScreen: React.FC<SearchDashboardScreenProps> = ({
@@ -40,7 +41,13 @@ export const SearchDashboardScreen: React.FC<SearchDashboardScreenProps> = ({
   onNavigateToPublish,
   onNavigateToTrips,
   onNavigateToProfile,
+  onLogout,
+  onRequireAuth,
 }) => {
+  const userCtx = useContext(UserContext);
+  const { showToast } = useToast();
+  const hasActiveAuth = (userCtx ? userCtx.isAuthenticated : true) && hasValidAuthToken();
+
   const [origin, setOrigin] = useState<string>('Palermo');
   const [destination, setDestination] = useState<string>('Pilar');
   const [date, setDate] = useState<string>('2026-09-17');
@@ -54,7 +61,19 @@ export const SearchDashboardScreen: React.FC<SearchDashboardScreenProps> = ({
     { id: '4', origin: 'Belgrano', destination: 'Nordelta', label: 'Belgrano → Nordelta', subtitle: 'Acceso Tigre' },
   ];
 
+  const requireAuthRedirect = (message: string): boolean => {
+    if (hasActiveAuth) return false;
+    showToast(message, 'error');
+    if (onRequireAuth) {
+      onRequireAuth(message);
+    } else if (onLogout) {
+      onLogout();
+    }
+    return true;
+  };
+
   const handleSelectFrequentRoute = (route: { origin: string; destination: string }) => {
+    if (requireAuthRedirect('Debes iniciar sesión antes de buscar viajes.')) return;
     setOrigin(route.origin);
     setDestination(route.destination);
     onSearch({
@@ -67,6 +86,7 @@ export const SearchDashboardScreen: React.FC<SearchDashboardScreenProps> = ({
 
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (requireAuthRedirect('Debes iniciar sesión antes de buscar viajes.')) return;
     onSearch({
       origin,
       destination,
@@ -76,6 +96,7 @@ export const SearchDashboardScreen: React.FC<SearchDashboardScreenProps> = ({
   };
 
   const handleTabChange = (tab: BottomNavTab) => {
+    if (requireAuthRedirect('Debes iniciar sesión para acceder a esta sección.')) return;
     setActiveNavTab(tab);
     if (tab === 'publish') onNavigateToPublish();
     else if (tab === 'trips') onNavigateToTrips();
@@ -285,7 +306,10 @@ export const SearchDashboardScreen: React.FC<SearchDashboardScreenProps> = ({
           <button
             id="home-publish-trip-btn"
             type="button"
-            onClick={onNavigateToPublish}
+            onClick={() => {
+              if (requireAuthRedirect('Debes iniciar sesión antes de publicar un viaje.')) return;
+              onNavigateToPublish();
+            }}
             className="shrink-0 px-3.5 py-2 rounded-[10px] bg-[#FFFFFF] text-[#00A896] text-xs font-bold hover:bg-white/95 transition shadow-xs cursor-pointer"
           >
             Publicar
@@ -317,6 +341,10 @@ export const SearchDashboardScreen: React.FC<SearchDashboardScreenProps> = ({
         activeTab={activeNavTab}
         onTabChange={handleTabChange}
         isDriver={isDriver}
+        isAuthenticated={hasActiveAuth}
+        onUnauthorizedNavigation={() => {
+          requireAuthRedirect('Debes iniciar sesión para continuar.');
+        }}
       />
     </div>
   );

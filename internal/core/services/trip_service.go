@@ -21,6 +21,7 @@ type TripService struct {
 	pricingCalculator PricingCalculator
 	bookingRepo       ports.BookingRepository
 	escrowRepo        ports.EscrowRepository
+	pricingConfigRepo ports.PricingConfigRepository
 	clock             func() time.Time
 }
 
@@ -51,6 +52,8 @@ func NewTripService(
 			svc.bookingRepo = r
 		case ports.EscrowRepository:
 			svc.escrowRepo = r
+		case ports.PricingConfigRepository:
+			svc.pricingConfigRepo = r
 		}
 	}
 
@@ -178,7 +181,31 @@ func (s *TripService) CreateTrip(ctx context.Context, input ports.CreateTripInpu
 	}
 	pricePerSeat := domain.MoneyFromCents(input.PricePerSeat.Amount, tripCurrency)
 
-	costMatrix := s.pricingCalculator.CalculatePricing(distanceKm, routeDetails.EstimatedTollCost, input.SeatsOffered)
+	var costMatrix domain.CostMatrix
+	if s.pricingConfigRepo != nil {
+		if activeCfg, cfgErr := s.pricingConfigRepo.GetActive(ctx); cfgErr == nil && activeCfg != nil {
+			tollInterval := activeCfg.TollIntervalKm
+			if tollInterval <= 0 {
+				tollInterval = domain.DefaultTollIntervalKm
+			}
+			tollsCount := int(distanceKm / float64(tollInterval))
+			dynamicTollCost := activeCfg.TollRatePerStation.Mul(int64(tollsCount))
+			depreciationCost := domain.CalculateDepreciationEstimate(distanceKm, activeCfg.VehicleDepreciationPerKm)
+			combinedNonFuelCost, addErr := dynamicTollCost.Add(depreciationCost)
+			if addErr == nil {
+				costMatrix = s.pricingCalculator.CalculatePricingWithCustomRates(
+					distanceKm,
+					combinedNonFuelCost,
+					input.SeatsOffered,
+					activeCfg.FuelConsumptionLitersPer100Km,
+					activeCfg.FuelPricePerLiter,
+				)
+			}
+		}
+	}
+	if costMatrix.Currency == "" {
+		costMatrix = s.pricingCalculator.CalculatePricing(distanceKm, routeDetails.EstimatedTollCost, input.SeatsOffered)
+	}
 	if costMatrix.Currency != tripCurrency {
 		return nil, fmt.Errorf("%w: moneda del viaje %s incompatible con tarifa de referencia %s", domain.ErrCurrencyMismatch, tripCurrency, costMatrix.Currency)
 	}

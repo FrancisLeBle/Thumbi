@@ -1,4 +1,5 @@
-import { apiClient } from './apiClient';
+import { apiClient, ApiClientError } from './apiClient';
+import { requireActiveSession } from './authService';
 import type {
   Trip as ApiTrip,
   TripStatus,
@@ -10,6 +11,13 @@ import type {
   TripSearchResult,
 } from '../types';
 
+function isAuthError(err: unknown): boolean {
+  return (
+    err instanceof ApiClientError &&
+    (err.code === 'UNAUTHORIZED' || err.status === 401 || err.status === 403)
+  );
+}
+
 export type {
   TripStatus,
   Driver,
@@ -20,86 +28,7 @@ export type {
   TripSearchResult,
 };
 
-export const INITIAL_TRIPS_DATA: StoredTrip[] = [
-  {
-    id: 'trip-mock-1',
-    origin: 'Palermo (Plaza Italia)',
-    destination: 'Pilar (Parque Industrial / Km 50)',
-    date: '2026-09-17',
-    time: '08:15',
-    price: 1800,
-    totalSeats: 4,
-    availableSeats: 3,
-    driver: {
-      name: 'Carlos M.',
-      rating: 4.9,
-      reviewsCount: 38,
-      verified: true,
-      vehicle: 'Toyota Corolla Blanco',
-      phone: '+5491148291123',
-    },
-    status: 'SCHEDULED',
-    role: 'passenger',
-  },
-  {
-    id: 'trip-mock-2',
-    origin: 'Nuñez (Puente Saavedra)',
-    destination: 'La Plata (Terminal / Calle 44)',
-    date: '2026-09-17',
-    time: '09:00',
-    price: 2500,
-    totalSeats: 4,
-    availableSeats: 2,
-    driver: {
-      name: 'Valeria R.',
-      rating: 5.0,
-      reviewsCount: 52,
-      verified: true,
-      vehicle: 'Peugeot 208 Gris',
-      phone: '+5491159382214',
-    },
-    status: 'SCHEDULED',
-    role: 'passenger',
-  },
-  {
-    id: 'trip-mock-3',
-    origin: 'Palermo (Puente Pacífico)',
-    destination: 'Pilar (Centro / Las Palmas)',
-    date: '2026-09-18',
-    time: '18:30',
-    price: 1900,
-    totalSeats: 4,
-    availableSeats: 3,
-    driver: {
-      name: 'Juan Francisco Lorusso',
-      rating: 4.9,
-      reviewsCount: 38,
-      verified: true,
-      vehicle: 'Toyota Corolla Blanco',
-    },
-    status: 'SCHEDULED',
-    role: 'driver',
-  },
-  {
-    id: 'trip-mock-4',
-    origin: 'Belgrano (Cabildo y Juramento)',
-    destination: 'San Isidro (Estación Mitre)',
-    date: '2026-09-15',
-    time: '14:00',
-    price: 1200,
-    totalSeats: 3,
-    availableSeats: 0,
-    driver: {
-      name: 'Martín G.',
-      rating: 4.8,
-      reviewsCount: 19,
-      verified: true,
-      vehicle: 'Chevrolet Onix Negro',
-    },
-    status: 'COMPLETED',
-    role: 'passenger',
-  },
-];
+export const INITIAL_TRIPS_DATA: StoredTrip[] = [];
 
 const KNOWN_COORDINATES: Record<string, { lat: number; lon: number }> = {
   palermo: { lat: -34.5815, lon: -58.4208 },
@@ -166,6 +95,7 @@ export interface MyBookingsApiResponse {
     status: string;
     paymentGatewayRef?: string;
     createdAt: string;
+    role?: 'passenger' | 'driver';
     trip?: {
       id: string;
       originTitle?: string;
@@ -181,6 +111,9 @@ export interface MyBookingsApiResponse {
       driverPhone?: string;
       driverRating?: number;
       driverReviewsCount?: number;
+      carModel?: string;
+      carPlate?: string;
+      vehicle?: string;
     };
   }>;
   count: number;
@@ -188,52 +121,72 @@ export interface MyBookingsApiResponse {
 
 /**
  * Consulta la lista de viajes propios del usuario conectando con GET /v1/bookings/my-bookings.
+ * Exige una sesión activa.
  */
 export async function fetchTripsApi(): Promise<StoredTrip[]> {
+  requireActiveSession('Debes iniciar sesión para ver tus viajes.');
+
   try {
     const res = await apiClient.get<MyBookingsApiResponse>('/v1/bookings/my-bookings');
-    if (res?.bookings && Array.isArray(res.bookings) && res.bookings.length > 0) {
+    if (res?.bookings && Array.isArray(res.bookings)) {
       return res.bookings.map((b) => {
         const tripData = b.trip;
         const depTime = tripData?.departureTime || b.createdAt;
         const [datePart, timePartWithZ] = depTime.split('T');
         const timePart = timePartWithZ ? timePartWithZ.substring(0, 5) : '08:00';
+        const vehicleLabel =
+          tripData?.vehicle ||
+          (tripData?.carModel && tripData?.carPlate
+            ? `${tripData.carModel} • ${tripData.carPlate}`
+            : tripData?.carModel) ||
+          'Sin vehículo asignado';
 
         return {
           id: b.id,
           origin: tripData?.originTitle || tripData?.origin || 'Origen del viaje',
           destination: tripData?.destinationTitle || tripData?.destination || 'Destino del viaje',
-          date: datePart || '2026-09-18',
+          date: datePart || new Date().toISOString().split('T')[0],
           time: timePart,
-          price: tripData?.pricePerSeat || 2500,
+          price: tripData?.pricePerSeat || 0,
           totalSeats: tripData?.seatsOffered || 4,
           availableSeats: tripData?.availableSeats !== undefined ? tripData?.availableSeats : 0,
           driver: {
-            name: tripData?.driverName || 'Conductor asignado',
-            rating: tripData?.driverRating || 4.9,
-            reviewsCount: tripData?.driverReviewsCount || 20,
+            name: tripData?.driverName || 'Conductor',
+            rating: typeof tripData?.driverRating === 'number' ? tripData.driverRating : 0,
+            reviewsCount: typeof tripData?.driverReviewsCount === 'number' ? tripData.driverReviewsCount : 0,
             verified: true,
-            vehicle: 'Vehículo verificado',
-            phone: tripData?.driverPhone || '+5491148291123',
+            vehicle: vehicleLabel,
+            phone: tripData?.driverPhone || '',
           },
           status: b.status || 'SCHEDULED',
-          role: 'passenger',
+          role: b.role === 'driver' ? 'driver' : 'passenger',
         };
       });
     }
-  } catch {
-    // Si la sesión no tiene reservas remotas, retornamos datos base
+  } catch (err: unknown) {
+    if (isAuthError(err)) {
+      throw err;
+    }
   }
 
-  return INITIAL_TRIPS_DATA;
+  return [];
 }
 
 /**
  * Búsqueda geoespacial consumiendo GET /v1/trips/search con parámetros PostGIS.
+ * Exige una sesión activa antes de ejecutar la consulta.
  */
 export async function searchTrips(params: SearchTripsParams = {}): Promise<TripSearchResult[]> {
-  const origCoords = resolveCoordinates(params.origin, { lat: -34.5815, lon: -58.4208 }); // Palermo default
-  const destCoords = resolveCoordinates(params.destination, { lat: -34.4587, lon: -58.9142 }); // Pilar default
+  requireActiveSession('Debes iniciar sesión antes de buscar viajes.');
+
+  const origCoords =
+    typeof params.originLat === 'number' && typeof params.originLng === 'number'
+      ? { lat: params.originLat, lon: params.originLng }
+      : resolveCoordinates(params.origin, { lat: -34.5815, lon: -58.4208 }); // Palermo default
+  const destCoords =
+    typeof params.destinationLat === 'number' && typeof params.destinationLng === 'number'
+      ? { lat: params.destinationLat, lon: params.destinationLng }
+      : resolveCoordinates(params.destination, { lat: -34.4587, lon: -58.9142 }); // Pilar default
 
   try {
     const queryParams: Record<string, string | number> = {
@@ -253,77 +206,57 @@ export async function searchTrips(params: SearchTripsParams = {}): Promise<TripS
       params: queryParams,
     });
 
-    if (res?.results && Array.isArray(res.results) && res.results.length > 0) {
+    if (res?.results && Array.isArray(res.results)) {
       return res.results.map((r) => ({
         id: r.id,
         driverId: r.driverId || `drv-${r.id}`,
         driverName: r.driverName || 'Conductor Verificado',
-        driverRating: typeof r.driverRating === 'number' ? r.driverRating : 4.9,
-        driverReviewsCount: typeof r.driverReviewsCount === 'number' ? r.driverReviewsCount : 35,
+        driverRating: typeof r.driverRating === 'number' ? r.driverRating : 0,
+        driverReviewsCount: typeof r.driverReviewsCount === 'number' ? r.driverReviewsCount : 0,
         driverVerified: r.driverVerified !== false,
-        driverPhoneNumber: r.driverPhoneNumber || r.driverPhone || '+5491148291123',
+        driverPhoneNumber: r.driverPhoneNumber || r.driverPhone || '',
         driverAvatarUrl: r.driverAvatarUrl,
-        carModel: r.carModel || 'Toyota Corolla Blanco',
-        carColor: r.carColor || 'Blanco',
+        carModel: r.carModel || 'Vehículo verificado',
+        carColor: r.carColor || '',
         durationMinutes: r.durationMinutes || 45,
-        origin: r.originTitle || r.origin || params.origin || 'Palermo (Plaza Italia)',
-        destination: r.destinationTitle || r.destination || params.destination || 'Pilar (Centro)',
-        pricePerSeat: r.pricePerSeat || 1800,
-        availableSeats: r.availableSeats !== undefined ? r.availableSeats : (r.seatsOffered || 3),
+        origin: r.originTitle || r.origin || params.origin || 'Origen',
+        destination: r.destinationTitle || r.destination || params.destination || 'Destino',
+        pricePerSeat: r.pricePerSeat || 0,
+        availableSeats: r.availableSeats !== undefined ? r.availableSeats : (r.seatsOffered || 1),
         departureTime: r.departureTime || new Date().toISOString(),
         status: (r.status === 'IN_PROGRESS' || r.status === 'COMPLETED' || r.status === 'CANCELLED'
           ? r.status
           : 'SCHEDULED') as TripStatus,
       }));
     }
-  } catch {
-    // Si el backend remoto está desconectado en preview, adaptamos los viajes iniciales
+  } catch (err: unknown) {
+    if (isAuthError(err)) {
+      throw err;
+    }
+    if (err instanceof ApiClientError && err.code !== 'NETWORK_ERROR') {
+      throw err;
+    }
+    throw err;
   }
 
-  // Búsqueda adaptativa de respaldo
-  return [
-    {
-      id: 'trip-pal-pil-1',
-      driverId: 'drv-carlos-101',
-      driverName: 'Carlos M.',
-      driverRating: 4.9,
-      driverReviewsCount: 38,
-      driverVerified: true,
-      driverPhoneNumber: '+5491148291123',
-      carModel: 'Toyota Corolla Blanco',
-      durationMinutes: 45,
-      origin: params.origin || 'Palermo (Plaza Italia)',
-      destination: params.destination || 'Pilar (Parque Industrial / Km 50)',
-      pricePerSeat: 1800,
-      availableSeats: 3,
-      departureTime: '2026-09-17T08:15:00Z',
-      status: 'SCHEDULED',
-    },
-    {
-      id: 'trip-pal-pil-2',
-      driverId: 'drv-valeria-102',
-      driverName: 'Valeria R.',
-      driverRating: 5.0,
-      driverReviewsCount: 52,
-      driverVerified: true,
-      carModel: 'Peugeot 208 Gris',
-      durationMinutes: 40,
-      origin: params.origin || 'Palermo (Puente Pacífico)',
-      destination: params.destination || 'Pilar (Centro / Las Palmas)',
-      pricePerSeat: 2100,
-      availableSeats: 2,
-      departureTime: '2026-09-17T08:45:00Z',
-      status: 'SCHEDULED',
-    },
-  ];
+  return [];
 }
 
 /**
  * Publica un nuevo viaje en ruta conectando con POST /v1/trips.
+ * Exige una sesión activa antes de ejecutarse.
  */
 export async function createTrip(payload: CreateTripPayload): Promise<ApiTrip> {
-  const origCoords = resolveCoordinates(payload.origin, { lat: -34.5815, lon: -58.4208 });
-  const destCoords = resolveCoordinates(payload.destination, { lat: -34.4587, lon: -58.9142 });
+  requireActiveSession('Debes iniciar sesión antes de publicar un viaje.');
+
+  const origCoords =
+    typeof payload.originLat === 'number' && typeof payload.originLng === 'number'
+      ? { lat: payload.originLat, lon: payload.originLng }
+      : resolveCoordinates(payload.origin, { lat: -34.5815, lon: -58.4208 });
+  const destCoords =
+    typeof payload.destinationLat === 'number' && typeof payload.destinationLng === 'number'
+      ? { lat: payload.destinationLat, lon: payload.destinationLng }
+      : resolveCoordinates(payload.destination, { lat: -34.4587, lon: -58.9142 });
 
   const res = await apiClient.post<{ message: string; trip: ApiTrip }>('/v1/trips', {
     vehicle_id: 'veh-active-user',
@@ -353,12 +286,19 @@ export async function createTrip(payload: CreateTripPayload): Promise<ApiTrip> {
 
 /**
  * Publica un viaje utilizando el payload de formulario completo.
+ * Exige una sesión activa antes de ejecutarse.
  */
 export async function publishTripApi(tripData: PublishTripPayload): Promise<StoredTrip> {
+  requireActiveSession('Debes iniciar sesión antes de publicar un viaje.');
+
   const departureIso = `${tripData.date}T${tripData.time}:00Z`;
   const created = await createTrip({
     origin: tripData.origin,
     destination: tripData.destination,
+    originLat: tripData.originLat,
+    originLng: tripData.originLng,
+    destinationLat: tripData.destinationLat,
+    destinationLng: tripData.destinationLng,
     pricePerSeat: tripData.price,
     availableSeats: tripData.totalSeats || 4,
     departureTime: departureIso,
@@ -374,11 +314,11 @@ export async function publishTripApi(tripData: PublishTripPayload): Promise<Stor
     totalSeats: tripData.totalSeats || 4,
     availableSeats: created.availableSeats,
     driver: tripData.driver || {
-      name: 'Juan Francisco Lorusso',
-      rating: 4.9,
-      reviewsCount: 38,
-      verified: true,
-      vehicle: 'Toyota Corolla Blanco',
+      name: 'Conductor',
+      rating: 0,
+      reviewsCount: 0,
+      verified: false,
+      vehicle: 'Vehículo registrado',
     },
     status: created.status || 'SCHEDULED',
     role: 'driver',
@@ -390,6 +330,7 @@ export async function publishTripApi(tripData: PublishTripPayload): Promise<Stor
  * Endpoint: POST /v1/trips/:id/complete
  */
 export async function completeTripApi(tripId: string): Promise<ApiTrip> {
+  requireActiveSession('Debes iniciar sesión para finalizar el viaje.');
   const res = await apiClient.post<{ message: string; status: string; trip: ApiTrip }>(
     `/v1/trips/${tripId}/complete`
   );
@@ -401,9 +342,13 @@ export async function completeTripApi(tripId: string): Promise<ApiTrip> {
  * Endpoint: DELETE /v1/trips/:id
  */
 export async function cancelTripApi(tripId: string): Promise<StoredTrip> {
+  requireActiveSession('Debes iniciar sesión para cancelar el viaje.');
   try {
     await apiClient.delete(`/v1/trips/${tripId}`);
-  } catch {
+  } catch (err: unknown) {
+    if (isAuthError(err)) {
+      throw err;
+    }
     // Tolerancia en vista previa
   }
 
@@ -429,30 +374,54 @@ export async function bookTripApi(
   tripId: string,
   seatsToBook = 1
 ): Promise<{ success: boolean; trip: StoredTrip }> {
-  try {
-    await apiClient.post('/v1/bookings', {
-      trip_id: tripId,
-      seats_requested: seatsToBook,
-    });
-  } catch {
-    // Si la API remota está offline, emulamos la respuesta exitosa
-  }
+  requireActiveSession('Debes iniciar sesión para reservar un viaje.');
+  const res = await apiClient.post<{
+    booking?: {
+      id?: string;
+      status?: string;
+      unitPrice?: number;
+      tripSummary?: {
+        tripId?: string;
+        originTitle?: string;
+        destinationTitle?: string;
+        departureTime?: string;
+        driverFullName?: string;
+        vehicleModel?: string;
+        vehiclePlate?: string;
+      };
+    };
+  }>('/v1/bookings', {
+    trip_id: tripId,
+    seats_requested: seatsToBook,
+  });
 
-  const fallback: StoredTrip = {
-    id: tripId,
-    origin: 'Palermo (Plaza Italia)',
-    destination: 'Pilar (Km 50)',
-    date: new Date().toISOString().split('T')[0],
-    time: '08:30',
-    price: 1800,
+  const summary = res?.booking?.tripSummary;
+  const dep = summary?.departureTime || new Date().toISOString();
+  const [datePart, timePart] = dep.split('T');
+
+  const mappedTrip: StoredTrip = {
+    id: res?.booking?.id || tripId,
+    origin: summary?.originTitle || 'Origen del viaje',
+    destination: summary?.destinationTitle || 'Destino del viaje',
+    date: datePart || new Date().toISOString().split('T')[0],
+    time: timePart ? timePart.substring(0, 5) : '08:00',
+    price: res?.booking?.unitPrice || 0,
     totalSeats: 4,
-    availableSeats: Math.max(0, 3 - seatsToBook),
-    driver: 'Carlos M.',
-    status: 'SCHEDULED',
+    availableSeats: 0,
+    driver: {
+      name: summary?.driverFullName || 'Conductor',
+      rating: 0,
+      reviewsCount: 0,
+      verified: true,
+      vehicle: summary?.vehicleModel
+        ? `${summary.vehicleModel}${summary.vehiclePlate ? ` • ${summary.vehiclePlate}` : ''}`
+        : 'Vehículo verificado',
+    },
+    status: res?.booking?.status || 'CONFIRMED',
     role: 'passenger',
   };
 
-  return { success: true, trip: fallback };
+  return { success: true, trip: mappedTrip };
 }
 
 /**
@@ -462,6 +431,7 @@ export async function updateTripStatus(
   tripId: string,
   status: 'SCHEDULED' | 'IN_PROGRESS' | 'COMPLETED' | 'CANCELLED'
 ): Promise<ApiTrip> {
+  requireActiveSession('Debes iniciar sesión para actualizar el viaje.');
   if (status === 'COMPLETED') {
     return completeTripApi(tripId);
   }
@@ -469,20 +439,7 @@ export async function updateTripStatus(
     await cancelTripApi(tripId);
   }
 
-  try {
-    return await apiClient.patch<ApiTrip>(`/v1/trips/${tripId}/status`, { status });
-  } catch {
-    return {
-      id: tripId,
-      driverId: 'drv-current-user',
-      origin: 'Palermo (Plaza Italia)',
-      destination: 'Pilar (Parque Industrial)',
-      pricePerSeat: 3500,
-      availableSeats: 3,
-      departureTime: new Date().toISOString(),
-      status,
-    };
-  }
+  return await apiClient.patch<ApiTrip>(`/v1/trips/${tripId}/status`, { status });
 }
 
 export const tripService = {

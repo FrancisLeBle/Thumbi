@@ -15,7 +15,9 @@ import { CreateDisputeModal } from '../components/CreateDisputeModal';
 import { ContactDriverModal } from '../components/ContactDriverModal';
 import { Toast } from '../components/Toast';
 import { tripService } from '../services/tripService';
-import { useTripContext, Trip, Driver } from '../context/TripContext';
+import { ApiClientError } from '../services/apiClient';
+import { getErrorMessage } from '../utils/errorHelpers';
+import { useTripContext, Driver } from '../context/TripContext';
 import { useToast } from '../context/ToastContext';
 
 export interface MyTripsScreenProps {
@@ -24,6 +26,7 @@ export interface MyTripsScreenProps {
   onNavigateToPublish: () => void;
   onNavigateToProfile: () => void;
   onSelectBookingForDispute?: (bookingId: string) => void;
+  onRequireAuth?: (message?: string) => void;
   initialManageTrip?: boolean;
 }
 
@@ -58,10 +61,10 @@ const normalizeTripStatus = (status?: string): 'SCHEDULED' | 'IN_PROGRESS' | 'CO
 };
 
 export const MyTripsScreen: React.FC<MyTripsScreenProps> = ({
-  onNavigateToHome,
   onNavigateToSearch,
   onNavigateToPublish,
   onNavigateToProfile,
+  onRequireAuth,
   initialManageTrip = false,
 }) => {
   // Consumimos el contexto global de viajes y toasts
@@ -91,21 +94,21 @@ export const MyTripsScreen: React.FC<MyTripsScreenProps> = ({
     if (typeof driver === 'object' && driver !== null) {
       return {
         name: driver.name || 'Conductor',
-        rating: driver.rating ?? 4.9,
-        vehicle: driver.vehicle || 'Toyota Corolla • AA 123 CD',
-        phone: driver.phone || '+5491148291123',
+        rating: typeof driver.rating === 'number' ? driver.rating : 0,
+        vehicle: driver.vehicle || 'Sin vehículo asignado',
+        phone: driver.phone || '',
       };
     }
     return {
-      name: typeof driver === 'string' && driver ? driver : 'Carlos M.',
-      rating: 4.9,
-      vehicle: 'Toyota Corolla • AA 123 CD',
-      phone: '+5491148291123',
+      name: typeof driver === 'string' && driver ? driver : 'Conductor',
+      rating: 0,
+      vehicle: 'Sin vehículo asignado',
+      phone: '',
     };
   };
 
   const getInitials = (name: string): string => {
-    if (!name) return 'CM';
+    if (!name) return 'US';
     const parts = name.trim().split(/\s+/);
     if (parts.length >= 2) {
       return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
@@ -119,7 +122,9 @@ export const MyTripsScreen: React.FC<MyTripsScreenProps> = ({
   );
 
   // Estado para la subpantalla de gestión de viaje
-  const [isManagingView, setIsManagingView] = useState<boolean>(initialManageTrip);
+  const [isManagingView, setIsManagingView] = useState<boolean>(
+    Boolean(initialManageTrip && driverTrips[0])
+  );
 
   // Estados interactivos para modales y notificaciones
   const [isCancelConfirmOpen, setIsCancelConfirmOpen] = useState<boolean>(false);
@@ -148,71 +153,47 @@ export const MyTripsScreen: React.FC<MyTripsScreenProps> = ({
   } | null>(null);
 
   // Datos del viaje activo gestionado como Conductor
-  const [managedTrip, setManagedTrip] = useState<ManagedTrip>(() => {
+  const [managedTrip, setManagedTrip] = useState<ManagedTrip | null>(() => {
     const defaultTrip = driverTrips[0];
-    if (defaultTrip) {
-      const drv = getDriverInfo(defaultTrip.driver);
-      const occupied = Math.max(0, defaultTrip.totalSeats - defaultTrip.availableSeats);
-      return {
-        id: defaultTrip.id,
-        origin: defaultTrip.origin,
-        destination: defaultTrip.destination,
-        departureTimeText: `${defaultTrip.date} • ${defaultTrip.time} hs`,
-        totalSeats: defaultTrip.totalSeats,
-        occupiedSeats: occupied,
-        pricePerSeat: defaultTrip.price,
-        status: normalizeTripStatus(defaultTrip.status),
-        carInfo: drv.vehicle,
-        passengers: [
-          {
-            id: `pass-${defaultTrip.id}-1`,
-            name: 'Sofía F.',
-            initials: 'SF',
-            rating: 4.9,
-            verified: true,
-            phone: '+5491148291123',
-            seatsBooked: Math.max(1, occupied),
-          },
-        ],
-      };
-    }
+    if (!defaultTrip) return null;
+    const drv = getDriverInfo(defaultTrip.driver);
+    const occupied = Math.max(0, defaultTrip.totalSeats - defaultTrip.availableSeats);
     return {
-      id: 'trip-published-pilar',
-      origin: 'Palermo, CABA',
-      destination: 'Pilar, Bs. As.',
-      departureTimeText: 'Hoy, 18:30 hs',
-      totalSeats: 3,
-      occupiedSeats: 1,
-      pricePerSeat: 3500,
-      status: 'SCHEDULED',
-      carInfo: 'Toyota Corolla • AA 123 CD',
-      passengers: [
-        {
-          id: 'pass-sofia-1',
-          name: 'Sofía F.',
-          initials: 'SF',
-          rating: 4.9,
-          verified: true,
-          phone: '+5491148291123',
-          seatsBooked: 1,
-        },
-      ],
+      id: defaultTrip.id,
+      origin: defaultTrip.origin,
+      destination: defaultTrip.destination,
+      departureTimeText: `${defaultTrip.date} • ${defaultTrip.time} hs`,
+      totalSeats: defaultTrip.totalSeats,
+      occupiedSeats: occupied,
+      pricePerSeat: defaultTrip.price,
+      status: normalizeTripStatus(defaultTrip.status),
+      carInfo: drv.vehicle,
+      passengers: [],
     };
   });
 
   // Acciones de Conductor sobre el viaje publicado
   const handleStartTrip = async () => {
-    if (isUpdatingStatus) return;
+    if (isUpdatingStatus || !managedTrip) return;
     setIsUpdatingStatus(true);
     try {
       await tripService.updateTripStatus(managedTrip.id, 'IN_PROGRESS');
-      setManagedTrip((prev) => ({ ...prev, status: 'IN_PROGRESS' }));
+      setManagedTrip((prev) => (prev ? { ...prev, status: 'IN_PROGRESS' } : prev));
       setToast({
         message: '¡Viaje iniciado con éxito! Conduce con precaución.',
         type: 'success',
       });
-    } catch {
-      setManagedTrip((prev) => ({ ...prev, status: 'IN_PROGRESS' }));
+    } catch (err: unknown) {
+      if (
+        err instanceof ApiClientError &&
+        (err.code === 'UNAUTHORIZED' || err.status === 401 || err.status === 403)
+      ) {
+        const msg = getErrorMessage(err.code, err.message);
+        setToast({ message: msg, type: 'error' });
+        onRequireAuth?.(msg);
+        return;
+      }
+      setManagedTrip((prev) => (prev ? { ...prev, status: 'IN_PROGRESS' } : prev));
       setToast({
         message: '¡Viaje iniciado con éxito! Estado actualizado.',
         type: 'success',
@@ -223,7 +204,7 @@ export const MyTripsScreen: React.FC<MyTripsScreenProps> = ({
   };
 
   const handleConfirmCancelTrip = async () => {
-    const targetId = tripToCancel?.id || managedTrip.id;
+    const targetId = tripToCancel?.id || managedTrip?.id;
     if (!targetId) return;
 
     setIsUpdatingStatus(true);
@@ -231,13 +212,8 @@ export const MyTripsScreen: React.FC<MyTripsScreenProps> = ({
       if (cancelTrip) {
         await cancelTrip(targetId);
       }
-      try {
-        await tripService.cancelTripApi(targetId);
-      } catch {
-        // Tolerancia si el mock ya lo procesó
-      }
-      if (managedTrip.id === targetId) {
-        setManagedTrip((prev) => ({ ...prev, status: 'CANCELLED' }));
+      if (managedTrip?.id === targetId) {
+        setManagedTrip((prev) => (prev ? { ...prev, status: 'CANCELLED' } : prev));
       }
       setIsCancelConfirmOpen(false);
       setTripToCancel(null);
@@ -247,21 +223,34 @@ export const MyTripsScreen: React.FC<MyTripsScreenProps> = ({
         type: 'success',
       });
       showGlobalToast(msg, 'success');
-    } catch {
+    } catch (err: unknown) {
+      if (
+        err instanceof ApiClientError &&
+        (err.code === 'UNAUTHORIZED' || err.status === 401 || err.status === 403)
+      ) {
+        setIsCancelConfirmOpen(false);
+        setTripToCancel(null);
+        const msg = getErrorMessage(err.code, err.message);
+        setToast({ message: msg, type: 'error' });
+        showGlobalToast(msg, 'error');
+        onRequireAuth?.(msg);
+        return;
+      }
       setIsCancelConfirmOpen(false);
       setTripToCancel(null);
-      const msg = 'El viaje ha sido cancelado.';
+      const msg = 'No se pudo cancelar el viaje. Inténtalo nuevamente.';
       setToast({
         message: msg,
-        type: 'success',
+        type: 'error',
       });
-      showGlobalToast(msg, 'success');
+      showGlobalToast(msg, 'error');
     } finally {
       setIsUpdatingStatus(false);
     }
   };
 
   const handleShareTrip = () => {
+    if (!managedTrip) return;
     if (navigator.share) {
       navigator
         .share({
@@ -283,19 +272,17 @@ export const MyTripsScreen: React.FC<MyTripsScreenProps> = ({
     }
   };
 
-  const availableRemainingSeats = Math.max(
-    0,
-    managedTrip.totalSeats - managedTrip.occupiedSeats
-  );
-  const occupancyPercentage = Math.min(
-    100,
-    Math.round((managedTrip.occupiedSeats / managedTrip.totalSeats) * 100)
-  );
+  const availableRemainingSeats = managedTrip
+    ? Math.max(0, managedTrip.totalSeats - managedTrip.occupiedSeats)
+    : 0;
+  const occupancyPercentage = managedTrip && managedTrip.totalSeats > 0
+    ? Math.min(100, Math.round((managedTrip.occupiedSeats / managedTrip.totalSeats) * 100))
+    : 0;
 
   // =========================================================================
   // SUBPANTALLA: GESTIÓN DEL VIAJE PUBLICADO (ManageTripReact.md)
   // =========================================================================
-  if (isManagingView) {
+  if (isManagingView && managedTrip) {
     return (
       <div className="min-h-screen flex items-center justify-center p-0 md:p-6 bg-slate-900 font-sans antialiased select-none">
         {toast && (
@@ -446,54 +433,60 @@ export const MyTripsScreen: React.FC<MyTripsScreenProps> = ({
                   Pasajeros Confirmados ({managedTrip.passengers.length})
                 </h2>
 
-                {managedTrip.passengers.map((passenger) => (
-                  <div
-                    key={passenger.id}
-                    className="bg-white rounded-xl p-3.5 shadow-[0_2px_8px_rgba(0,0,0,0.04)] border border-[#E5E9EB]/60 flex items-center justify-between"
-                  >
-                    <div className="flex items-center gap-3">
-                      <div className="w-[42px] h-[42px] rounded-full bg-[#E6F7F5] text-[#00A896] font-bold text-sm flex items-center justify-center shrink-0">
-                        {passenger.initials}
-                      </div>
-                      <div className="flex flex-col justify-center">
-                        <div className="flex items-center gap-2">
-                          <span className="font-bold text-sm text-[#1A1A1A] leading-snug">
-                            {passenger.name}
-                          </span>
-                          <span className="text-xs text-amber-500 font-semibold flex items-center">
-                            {passenger.rating}{' '}
-                            <Star className="w-2.5 h-2.5 fill-amber-500 ml-0.5" />
-                          </span>
-                        </div>
-                        <div className="mt-0.5">
-                          {passenger.verified && (
-                            <span className="bg-[#E6F7F5] text-[#00A896] text-[11px] font-semibold px-2 py-0.5 rounded-full inline-flex items-center gap-1">
-                              <Check className="w-2.5 h-2.5 stroke-[2.5]" />
-                              DNI Verificado
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-
-                    <button
-                      id={`btn-chat-passenger-${passenger.id}`}
-                      aria-label={`Enviar mensaje a ${passenger.name}`}
-                      onClick={() => {
-                        setContactTarget({
-                          name: passenger.name,
-                          phone: passenger.phone,
-                          destination: managedTrip.destination,
-                        });
-                        setIsContactModalOpen(true);
-                      }}
-                      className="w-[38px] h-[38px] rounded-full bg-slate-100 hover:bg-slate-200 active:bg-slate-300 transition-colors flex items-center justify-center text-slate-700 cursor-pointer"
-                      type="button"
-                    >
-                      <MessageSquare className="w-5 h-5 text-slate-600 stroke-[1.8]" />
-                    </button>
+                {managedTrip.passengers.length === 0 ? (
+                  <div className="bg-white rounded-xl p-4 shadow-[0_2px_8px_rgba(0,0,0,0.04)] border border-[#E5E9EB]/60 text-xs text-[#6B7280] text-center">
+                    Aún no hay pasajeros confirmados en este viaje.
                   </div>
-                ))}
+                ) : (
+                  managedTrip.passengers.map((passenger) => (
+                    <div
+                      key={passenger.id}
+                      className="bg-white rounded-xl p-3.5 shadow-[0_2px_8px_rgba(0,0,0,0.04)] border border-[#E5E9EB]/60 flex items-center justify-between"
+                    >
+                      <div className="flex items-center gap-3">
+                        <div className="w-[42px] h-[42px] rounded-full bg-[#E6F7F5] text-[#00A896] font-bold text-sm flex items-center justify-center shrink-0">
+                          {passenger.initials}
+                        </div>
+                        <div className="flex flex-col justify-center">
+                          <div className="flex items-center gap-2">
+                            <span className="font-bold text-sm text-[#1A1A1A] leading-snug">
+                              {passenger.name}
+                            </span>
+                            <span className="text-xs text-amber-500 font-semibold flex items-center">
+                              {passenger.rating}{' '}
+                              <Star className="w-2.5 h-2.5 fill-amber-500 ml-0.5" />
+                            </span>
+                          </div>
+                          <div className="mt-0.5">
+                            {passenger.verified && (
+                              <span className="bg-[#E6F7F5] text-[#00A896] text-[11px] font-semibold px-2 py-0.5 rounded-full inline-flex items-center gap-1">
+                                <Check className="w-2.5 h-2.5 stroke-[2.5]" />
+                                DNI Verificado
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+
+                      <button
+                        id={`btn-chat-passenger-${passenger.id}`}
+                        aria-label={`Enviar mensaje a ${passenger.name}`}
+                        onClick={() => {
+                          setContactTarget({
+                            name: passenger.name,
+                            phone: passenger.phone,
+                            destination: managedTrip.destination,
+                          });
+                          setIsContactModalOpen(true);
+                        }}
+                        className="w-[38px] h-[38px] rounded-full bg-slate-100 hover:bg-slate-200 active:bg-slate-300 transition-colors flex items-center justify-center text-slate-700 cursor-pointer"
+                        type="button"
+                      >
+                        <MessageSquare className="w-5 h-5 text-slate-600 stroke-[1.8]" />
+                      </button>
+                    </div>
+                  ))
+                )}
               </section>
 
               {/* Available Seats */}
@@ -1152,17 +1145,7 @@ export const MyTripsScreen: React.FC<MyTripsScreenProps> = ({
                                 pricePerSeat: trip.price,
                                 status: normalizeTripStatus(trip.status),
                                 carInfo: drv.vehicle,
-                                passengers: [
-                                  {
-                                    id: `pass-${trip.id}-1`,
-                                    name: 'Sofía F.',
-                                    initials: 'SF',
-                                    rating: 4.9,
-                                    verified: true,
-                                    phone: '+5491148291123',
-                                    seatsBooked: Math.max(1, occupied),
-                                  },
-                                ],
+                                passengers: [],
                               });
                               setIsManagingView(true);
                             }}
@@ -1248,17 +1231,7 @@ export const MyTripsScreen: React.FC<MyTripsScreenProps> = ({
                                     pricePerSeat: trip.price,
                                     status: normalizeTripStatus(trip.status),
                                     carInfo: drv.vehicle,
-                                    passengers: [
-                                      {
-                                        id: `pass-${trip.id}-1`,
-                                        name: 'Sofía F.',
-                                        initials: 'SF',
-                                        rating: 4.9,
-                                        verified: true,
-                                        phone: '+5491148291123',
-                                        seatsBooked: Math.max(1, occupied),
-                                      },
-                                    ],
+                                    passengers: [],
                                   });
                                   setIsManagingView(true);
                                 }}

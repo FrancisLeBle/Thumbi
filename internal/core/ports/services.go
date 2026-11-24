@@ -374,6 +374,11 @@ type PlatformPricingConfigDTO struct {
 	LateCancelDriverCompPercent        float64
 	LateCancelPlatformRetentionBps     int64
 	LateCancelPlatformRetentionPercent float64
+	FuelPricePerLiter                  domain.Money
+	FuelConsumptionLitersPer100Km      float64
+	TollRatePerStation                 domain.Money
+	TollIntervalKm                     int
+	VehicleDepreciationPerKm           domain.Money
 	IsActive                           bool
 	UpdatedBy                          *uuid.UUID
 	UpdatedAt                          string
@@ -391,6 +396,11 @@ type UpdatePlatformPricingConfigInput struct {
 	LateCancelPassengerRefundBps   *int64
 	LateCancelDriverCompBps        *int64
 	LateCancelPlatformRetentionBps *int64
+	FuelPricePerLiterAmount        *int64
+	FuelConsumptionLitersPer100Km  *float64
+	TollRatePerStationAmount       *int64
+	TollIntervalKm                 *int
+	VehicleDepreciationPerKmAmount *int64
 }
 
 // BookingPricingQuoteDTO proyección con el desglose transparente para checkout previo a la reserva

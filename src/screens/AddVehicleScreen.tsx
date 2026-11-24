@@ -8,6 +8,8 @@ import type { VehicleFormData } from '../types';
 export interface AddVehicleScreenProps {
   onBack: () => void;
   onVehicleAdded?: () => void;
+  isOnboarding?: boolean;
+  onSkip?: () => void;
 }
 
 export type { VehicleFormData };
@@ -15,6 +17,8 @@ export type { VehicleFormData };
 export const AddVehicleScreen: React.FC<AddVehicleScreenProps> = ({
   onBack,
   onVehicleAdded,
+  isOnboarding = false,
+  onSkip,
 }) => {
   const { addVehicle, isLoading } = useUserContext();
   const { showToast: showGlobalToast } = useToast();
@@ -65,11 +69,12 @@ export const AddVehicleScreen: React.FC<AddVehicleScreenProps> = ({
       await addVehicle(cleanVehicle);
 
       showToast('¡Vehículo registrado con éxito!');
-      if (onVehicleAdded) {
-        onVehicleAdded();
-      }
       setTimeout(() => {
-        onBack(); // Redirección de regreso a ProfileScreen
+        if (onVehicleAdded) {
+          onVehicleAdded();
+        } else {
+          onBack();
+        }
       }, 500);
     } catch {
       showToast('Error al registrar el vehículo. Intente nuevamente.');
@@ -103,7 +108,7 @@ export const AddVehicleScreen: React.FC<AddVehicleScreenProps> = ({
             type="button"
             onClick={onBack}
             className="w-10 h-10 -ml-2 rounded-full flex items-center justify-center text-[#1A1A1A] hover:bg-[#EFF5F2] active:scale-95 transition-all cursor-pointer"
-            aria-label="Volver a Perfil"
+            aria-label={isOnboarding ? 'Volver atrás' : 'Volver a Perfil'}
           >
             <ChevronLeft className="w-6 h-6 stroke-[2.4] text-[#1A1A1A]" />
           </button>
@@ -111,9 +116,29 @@ export const AddVehicleScreen: React.FC<AddVehicleScreenProps> = ({
             id="add-vehicle-header-title"
             className="text-[18px] font-bold text-[#1A1A1A] text-center tracking-tight flex-1 mr-8"
           >
-            Agregar vehículo
+            {isOnboarding ? 'Crea tu cuenta' : 'Agregar vehículo'}
           </h1>
         </header>
+
+        {isOnboarding && (
+          <section className="pt-0.5 pb-1" data-purpose="onboarding-step-3-progress">
+            <div className="flex items-center justify-between text-[13px] mb-2">
+              <span className="text-[#00A896] font-semibold">Paso 3 de 3</span>
+              <span className="text-gray-500 font-normal">Datos del vehículo</span>
+            </div>
+            <div className="w-full h-1 bg-gray-200 rounded-full overflow-hidden">
+              <div className="h-full bg-[#00A896] w-full rounded-full transition-all duration-300" />
+            </div>
+            <div className="mt-4">
+              <h2 className="text-[22px] font-bold text-[#1A1A1A] tracking-tight leading-tight">
+                Registra tu vehículo
+              </h2>
+              <p className="text-[13.5px] leading-snug text-[#6B7280] mt-1">
+                Completa los datos del auto con el que ofrecerás tus viajes como conductor.
+              </p>
+            </div>
+          </section>
+        )}
 
         {/* Main Form Area */}
         <main className="space-y-5 pt-1">
@@ -222,7 +247,7 @@ export const AddVehicleScreen: React.FC<AddVehicleScreenProps> = ({
       </div>
 
       {/* Bottom Action Area: Botón de Guardado */}
-      <div id="save-vehicle-container" className="pt-4">
+      <div id="save-vehicle-container" className="pt-4 flex flex-col items-center">
         <button
           id="btn-save-vehicle"
           type="button"
@@ -239,10 +264,23 @@ export const AddVehicleScreen: React.FC<AddVehicleScreenProps> = ({
               <Loader2 className="w-5 h-5 animate-spin" />
               <span>Guardando vehículo...</span>
             </span>
+          ) : isOnboarding ? (
+            'Guardar vehículo y finalizar'
           ) : (
             'Guardar vehículo'
           )}
         </button>
+
+        {isOnboarding && onSkip && (
+          <button
+            id="skip-vehicle-onboarding-btn"
+            type="button"
+            onClick={onSkip}
+            className="mt-3 text-[#00A896] hover:underline text-[14px] font-medium transition cursor-pointer"
+          >
+            Hacer este paso más tarde
+          </button>
+        )}
       </div>
     </div>
   );

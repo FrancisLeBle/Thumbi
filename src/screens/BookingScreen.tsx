@@ -1,27 +1,25 @@
-import React, { useEffect, useState } from 'react';
+import React, { useContext, useEffect, useState } from 'react';
 import {
   ChevronLeft,
   Share2,
   Car,
   Star,
   Check,
-  MapPin,
   Loader2,
-  Calendar,
-  Phone,
-  MessageCircle,
   Search,
   PlusCircle,
   User,
+  MessageCircle,
 } from 'lucide-react';
 import { Trip, Booking, TripSearchResult, PlatformPricingConfig } from '../types';
 import { bookingService } from '../services/bookingService';
-import { ApiClientError } from '../services/apiClient';
+import { ApiClientError, hasValidAuthToken } from '../services/apiClient';
 import { getErrorMessage } from '../utils/errorHelpers';
 import { Toast } from '../components/Toast';
 import { ContactDriverModal } from '../components/ContactDriverModal';
 import { useTripContext } from '../context/TripContext';
 import { useToast } from '../context/ToastContext';
+import { UserContext } from '../context/UserContext';
 
 export interface BookingTripDetails extends Partial<TripSearchResult>, Partial<Trip> {
   id: string;
@@ -52,6 +50,7 @@ export interface BookingScreenProps {
   onBack?: () => void;
   onNavigateToTrips?: () => void;
   onNavigateToHome?: () => void;
+  onRequireAuth?: (message?: string) => void;
 }
 
 const defaultMockTrip: BookingTripDetails = {
@@ -81,10 +80,12 @@ export const BookingScreen: React.FC<BookingScreenProps> = ({
   onBookingSuccess,
   onBack,
   onNavigateToTrips,
-  onNavigateToHome,
+  onRequireAuth,
 }) => {
-  const { bookTrip, isLoading: isTripLoading } = useTripContext();
+  const { refreshTrips, isLoading: isTripLoading } = useTripContext();
   const { showToast: showGlobalToast } = useToast();
+  const userCtx = useContext(UserContext);
+  const hasActiveAuth = (userCtx ? userCtx.isAuthenticated : true) && hasValidAuthToken();
 
   const [seatsRequested, setSeatsRequested] = useState<number>(1);
   const [isLoading, setIsLoading] = useState<boolean>(false);
@@ -228,20 +229,23 @@ export const BookingScreen: React.FC<BookingScreenProps> = ({
 
   const handleConfirmBooking = async () => {
     if (isBusy) return;
+    if (!hasActiveAuth) {
+      const authMsg = 'Debes iniciar sesión antes de reservar un viaje.';
+      setToast({ message: authMsg, type: 'error' });
+      showGlobalToast(authMsg, 'error');
+      onRequireAuth?.(authMsg);
+      return;
+    }
+
     setIsLoading(true);
 
     try {
-      // Registrar reserva en la capa de servicios / TripContext
-      try {
-        await bookTrip(trip.id, seatsRequested);
-      } catch {
-        // En preview toleramos fallback
-      }
-
       const created = await bookingService.createBooking({
         tripId: trip.id,
         seatsRequested,
       });
+
+      await refreshTrips().catch(() => {});
 
       // Extraemos o generamos un código PIN de viaje de 4 dígitos
       const derivedPin = created.id.replace(/\D/g, '').slice(-4) || '4829';
@@ -258,27 +262,29 @@ export const BookingScreen: React.FC<BookingScreenProps> = ({
       });
       showGlobalToast(msg, 'success');
     } catch (err: unknown) {
-      // Si la API remota está offline en preview, creamos la reserva confirmada en memoria
-      const fallbackBooking: Booking = {
-        id: `bk-${Date.now().toString().slice(-6)}`,
-        tripId: trip.id,
-        passengerId: 'usr-sofia-pass',
-        seatsRequested,
-        status: 'CONFIRMED',
-        paymentGatewayRef: `pay-escrow-${Math.random().toString(36).substring(2, 9)}`,
-        createdAt: new Date().toISOString(),
-      };
+      if (
+        err instanceof ApiClientError &&
+        (err.code === 'UNAUTHORIZED' || err.status === 401 || err.status === 403)
+      ) {
+        const msg = getErrorMessage(err.code, err.message);
+        setToast({ message: msg, type: 'error' });
+        showGlobalToast(msg, 'error');
+        onRequireAuth?.(msg);
+        return;
+      }
 
-      setTripPinCode('4829');
-      setConfirmedBooking(fallbackBooking);
-      setIsConfirmed(true);
+      const msg =
+        err instanceof ApiClientError
+          ? getErrorMessage(err.code, err.message)
+          : err instanceof Error
+            ? err.message
+            : 'No se pudo confirmar la reserva. Inténtalo nuevamente.';
 
-      const msg = '¡Reserva confirmada con éxito! Fondos asegurados en Escrow.';
       setToast({
         message: msg,
-        type: 'success',
+        type: 'error',
       });
-      showGlobalToast(msg, 'success');
+      showGlobalToast(msg, 'error');
     } finally {
       setIsLoading(false);
     }
@@ -638,97 +644,11 @@ export const BookingScreen: React.FC<BookingScreenProps> = ({
               </section>
               {/* END: DriverCard */}
 
-              {/* BEGIN: RouteMapSection */}
+              {/* BEGIN: RouteItinerarySection */}
               <section
-                className="bg-white rounded-[14px] p-4 shadow-[0px_2px_8px_rgba(0,0,0,0.04)] border border-gray-100/80 space-y-4"
+                className="bg-white rounded-[14px] p-4 shadow-[0px_2px_8px_rgba(0,0,0,0.04)] border border-gray-100/80"
                 data-purpose="route-details-card"
               >
-                {/* Visual Stylized SVG Map Preview */}
-                <div className="relative w-full h-[152px] bg-[#d9ebd9] rounded-xl overflow-hidden shadow-inner border border-[#c4dec4]/60">
-                  {/* Map Background Vector Geometry */}
-                  <svg
-                    className="absolute inset-0 w-full h-full object-cover"
-                    preserveAspectRatio="none"
-                    viewBox="0 0 350 152"
-                    xmlns="http://www.w3.org/2000/svg"
-                  >
-                    {/* River / Water body stylized (Rio de la Plata edge) */}
-                    <path
-                      d="M0,0 L350,0 L350,30 Q280,45 200,40 Q130,35 70,80 Q20,120 0,140 Z"
-                      fill="#b9e2dc"
-                      opacity="0.7"
-                    />
-                    <path
-                      d="M0,0 L180,0 Q120,40 50,75 L0,120 Z"
-                      fill="#a5d8d0"
-                      opacity="0.6"
-                    />
-                    {/* City Green Grid Areas & Parks */}
-                    <rect fill="#cbe3c6" height="70" opacity="0.6" rx="6" width="130" x="180" y="55" />
-                    <rect fill="#c3dec0" height="50" opacity="0.7" rx="4" width="70" x="220" y="30" />
-                    <rect fill="#cfe6cc" height="40" opacity="0.6" rx="4" width="90" x="80" y="100" />
-                    {/* Secondary streets network */}
-                    <path
-                      d="M-10,40 L360,95 M-10,80 L360,135 M50,-10 L120,160 M170,-10 L240,160 M260,-10 L330,160"
-                      opacity="0.8"
-                      stroke="#FFFFFF"
-                      strokeWidth="1.2"
-                    />
-                    <path
-                      d="M80,50 L280,50 M60,110 L340,110"
-                      opacity="0.6"
-                      stroke="#FFFFFF"
-                      strokeWidth="1"
-                    />
-                    {/* Major Highway Trajectory */}
-                    <path
-                      d="M225,135 Q195,95 160,78 Q115,55 55,42"
-                      fill="none"
-                      stroke="#99d6cf"
-                      strokeLinecap="round"
-                      strokeWidth="5"
-                    />
-                    <path
-                      d="M225,135 Q195,95 160,78 Q115,55 55,42"
-                      fill="none"
-                      stroke="#00A896"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      strokeWidth="3"
-                    />
-                    <path
-                      d="M225,135 Q195,95 160,78 Q115,55 55,42"
-                      fill="none"
-                      stroke="#FFFFFF"
-                      strokeDasharray="3 4"
-                      strokeLinecap="round"
-                      strokeWidth="1"
-                    />
-                    {/* Origin Pin (Palermo) */}
-                    <circle cx="225" cy="135" fill="#00A896" r="4.5" stroke="#FFFFFF" strokeWidth="2" />
-                    {/* Destination Pin (Pilar) */}
-                    <circle cx="55" cy="42" fill="#E63946" r="4.5" stroke="#FFFFFF" strokeWidth="2" />
-                    {/* Map Labels */}
-                    <text fill="#52796F" fontFamily="sans-serif" fontSize="8" fontWeight="600" x="210" y="148">
-                      Palermo
-                    </text>
-                    <text fill="#52796F" fontFamily="sans-serif" fontSize="8" fontWeight="600" x="35" y="34">
-                      Pilar
-                    </text>
-                    <text fill="#6c9a8b" fontFamily="sans-serif" fontSize="7" opacity="0.8" x="140" y="96">
-                      Buenos Aires
-                    </text>
-                  </svg>
-
-                  {/* Floating Map Badge */}
-                  <div className="absolute top-2.5 left-2.5 bg-[#1A1A1A]/80 backdrop-blur-xs px-2.5 py-1 rounded-md flex items-center space-x-1.5 shadow-xs">
-                    <MapPin className="w-3 h-3 text-white" />
-                    <span className="text-[11px] font-medium text-white tracking-tight">
-                      Vista de ruta
-                    </span>
-                  </div>
-                </div>
-
                 {/* Route Itinerary Points (Origin & Destination) */}
                 <div className="relative pl-1 pr-0.5 pt-1 space-y-4">
                   {/* Continuous Vertical Dotted Line Indicator */}

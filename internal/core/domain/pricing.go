@@ -9,8 +9,18 @@ import (
 const (
 	// DefaultFuelConsumptionLitersPer100Km promedio nacional de vehículos de combustión/mixtos (8.5L / 100km)
 	DefaultFuelConsumptionLitersPer100Km = 8.5
+	// MaxFuelConsumptionLitersPer100Km consumo máximo parametrizable permitido (50L / 100km)
+	MaxFuelConsumptionLitersPer100Km = 50.0
 	// DefaultFuelPricePerLiterCents referencia base de combustible en centavos de ARS (110000 centavos = $1100.00 ARS / litro)
 	DefaultFuelPricePerLiterCents int64 = 110000
+	// DefaultTollRatePerStationCents tarifa base estimada por estación de peaje en centavos de ARS (150000 centavos = $1500.00 ARS)
+	DefaultTollRatePerStationCents int64 = 150000
+	// DefaultTollIntervalKm distancia promedio entre estaciones de peaje en rutas interurbanas (130 km)
+	DefaultTollIntervalKm = 130
+	// MinTollIntervalKm intervalo mínimo permitido entre peajes (10 km)
+	MinTollIntervalKm = 10
+	// DefaultVehicleDepreciationPerKmCents desgaste/depreciación vehicular por km en centavos de ARS (0 por defecto)
+	DefaultVehicleDepreciationPerKmCents int64 = 0
 	// DefaultContingencyMargin margen de imprevistos permitido (10% según RF-06 sin generar lucro)
 	DefaultContingencyMargin = 0.10
 	// DefaultContingencyMarginBps margen de imprevistos en puntos básicos enteros (1000 bps = 10.00%)
@@ -69,6 +79,17 @@ func CalculateFuelEstimate(distanceKm, consumptionLiters float64, pricePerLiter 
 		FuelPricePerLiter:       pricePerLiter,
 		TotalFuelCost:           MoneyFromCents(totalFuelCents, cur),
 	}
+}
+
+// CalculateDepreciationEstimate calcula el costo prorrateado de desgaste/depreciación vehicular según km recorridos.
+func CalculateDepreciationEstimate(distanceKm float64, ratePerKm Money) Money {
+	cur := ratePerKm.EffectiveCurrency()
+	if distanceKm <= 0 || ratePerKm.Amount <= 0 {
+		return ZeroMoney(cur)
+	}
+	kmMicros := int64(math.Round(distanceKm * 1_000_000))
+	cents := RoundDivHalfUp(kmMicros*ratePerKm.Amount, 1_000_000)
+	return MoneyFromCents(cents, cur)
 }
 
 // CalculateCapPrice calcula el precio tope máximo (Cap Price) por asiento en centavos exactos

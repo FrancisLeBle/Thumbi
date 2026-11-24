@@ -59,6 +59,9 @@ func (s *PlatformPricingService) UpdatePricingConfig(ctx context.Context, input 
 		}
 		cfg.Currency = parsedCur
 		cfg.PassengerFixedFee.Currency = parsedCur
+		cfg.FuelPricePerLiter.Currency = parsedCur
+		cfg.TollRatePerStation.Currency = parsedCur
+		cfg.VehicleDepreciationPerKm.Currency = parsedCur
 	}
 	if input.PassengerServiceFeeBps != nil {
 		cfg.PassengerServiceFeeBps = *input.PassengerServiceFeeBps
@@ -83,6 +86,21 @@ func (s *PlatformPricingService) UpdatePricingConfig(ctx context.Context, input 
 	}
 	if input.LateCancelPlatformRetentionBps != nil {
 		cfg.LateCancelPlatformRetentionBps = *input.LateCancelPlatformRetentionBps
+	}
+	if input.FuelPricePerLiterAmount != nil {
+		cfg.FuelPricePerLiter = domain.MoneyFromCents(*input.FuelPricePerLiterAmount, cfg.Currency)
+	}
+	if input.FuelConsumptionLitersPer100Km != nil {
+		cfg.FuelConsumptionLitersPer100Km = *input.FuelConsumptionLitersPer100Km
+	}
+	if input.TollRatePerStationAmount != nil {
+		cfg.TollRatePerStation = domain.MoneyFromCents(*input.TollRatePerStationAmount, cfg.Currency)
+	}
+	if input.TollIntervalKm != nil {
+		cfg.TollIntervalKm = *input.TollIntervalKm
+	}
+	if input.VehicleDepreciationPerKmAmount != nil {
+		cfg.VehicleDepreciationPerKm = domain.MoneyFromCents(*input.VehicleDepreciationPerKmAmount, cfg.Currency)
 	}
 
 	cfg.UpdatedBy = &input.AdminID
@@ -172,6 +190,11 @@ func toPlatformPricingConfigDTO(cfg *domain.PlatformPricingConfig) *ports.Platfo
 		LateCancelDriverCompPercent:        domain.BpsToPercent(cfg.LateCancelDriverCompBps),
 		LateCancelPlatformRetentionBps:     cfg.LateCancelPlatformRetentionBps,
 		LateCancelPlatformRetentionPercent: domain.BpsToPercent(cfg.LateCancelPlatformRetentionBps),
+		FuelPricePerLiter:                  cfg.FuelPricePerLiter,
+		FuelConsumptionLitersPer100Km:      cfg.FuelConsumptionLitersPer100Km,
+		TollRatePerStation:                 cfg.TollRatePerStation,
+		TollIntervalKm:                     cfg.TollIntervalKm,
+		VehicleDepreciationPerKm:           cfg.VehicleDepreciationPerKm,
 		IsActive:                           cfg.IsActive,
 		UpdatedBy:                          cfg.UpdatedBy,
 		UpdatedAt:                          cfg.UpdatedAt.UTC().Format(time.RFC3339),

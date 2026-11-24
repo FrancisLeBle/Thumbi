@@ -1,26 +1,36 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useContext } from 'react';
 import {
   ArrowLeft,
   Edit2,
   Check,
   Star,
   Loader2,
-  Calendar,
-  Users,
   Search,
   Car,
   PlusCircle,
   User,
   X,
-  MapPin,
-  Clock,
 } from 'lucide-react';
 import { tripService } from '../services/tripService';
+import { ApiClientError, hasValidAuthToken } from '../services/apiClient';
+import { UserContext } from '../context/UserContext';
+import { getErrorMessage } from '../utils/errorHelpers';
+import { Toast } from '../components/Toast';
+import { LocationAutocomplete } from '../components/LocationAutocomplete';
+import {
+  LocationOption,
+  findCatalogLocation,
+  isSameLocation,
+} from '../services/locationService';
 import type { TripSearchResult } from '../types';
 
 export interface SearchResultsScreenProps {
   initialOrigin?: string;
   initialDestination?: string;
+  initialOriginLat?: number;
+  initialOriginLng?: number;
+  initialDestinationLat?: number;
+  initialDestinationLng?: number;
   initialDate?: string;
   initialSeats?: number;
   onBackToHome: () => void;
@@ -29,13 +39,18 @@ export interface SearchResultsScreenProps {
   onNavigateToPublish: () => void;
   onNavigateToTrips: () => void;
   onNavigateToProfile: () => void;
+  onRequireAuth?: (message?: string) => void;
 }
 
 type FilterType = 'cheapest' | 'earliest' | 'verified' | null;
 
 export const SearchResultsScreen: React.FC<SearchResultsScreenProps> = ({
-  initialOrigin = 'Palermo',
-  initialDestination = 'Pilar',
+  initialOrigin = 'Palermo (Plaza Italia)',
+  initialDestination = 'Pilar (Km 50 / Palmas del Pilar)',
+  initialOriginLat,
+  initialOriginLng,
+  initialDestinationLat,
+  initialDestinationLng,
   initialDate = '2026-09-17',
   initialSeats = 1,
   onBackToHome,
@@ -44,9 +59,17 @@ export const SearchResultsScreen: React.FC<SearchResultsScreenProps> = ({
   onNavigateToPublish,
   onNavigateToTrips,
   onNavigateToProfile,
+  onRequireAuth,
 }) => {
+  const userCtx = useContext(UserContext);
+  const hasActiveAuth = (userCtx ? userCtx.isAuthenticated : true) && hasValidAuthToken();
+
   // Manejador seguro para redirigir a HomeScreen
   const handleBackToHome = () => {
+    if (!hasActiveAuth) {
+      onRequireAuth?.('Debes iniciar sesión para buscar viajes.');
+      return;
+    }
     if (onBackToHome) {
       onBackToHome();
     } else if (onNavigateToHome) {
@@ -57,16 +80,34 @@ export const SearchResultsScreen: React.FC<SearchResultsScreenProps> = ({
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [activeFilter, setActiveFilter] = useState<FilterType>('cheapest');
   const [isEditModalOpen, setIsEditModalOpen] = useState<boolean>(false);
+  const [toast, setToast] = useState<{
+    message: string;
+    type: 'error' | 'success';
+  } | null>(null);
 
   // Parámetros de búsqueda modificables
   const [origin, setOrigin] = useState<string>(initialOrigin);
   const [destination, setDestination] = useState<string>(initialDestination);
+  const [originCoords, setOriginCoords] = useState<{ lat?: number; lng?: number }>({
+    lat: initialOriginLat,
+    lng: initialOriginLng,
+  });
+  const [destinationCoords, setDestinationCoords] = useState<{ lat?: number; lng?: number }>({
+    lat: initialDestinationLat,
+    lng: initialDestinationLng,
+  });
   const [date, setDate] = useState<string>(initialDate);
   const [seats, setSeats] = useState<number>(initialSeats);
 
-  // Estados temporales para modal de edición
-  const [editOrigin, setEditOrigin] = useState<string>(initialOrigin);
-  const [editDestination, setEditDestination] = useState<string>(initialDestination);
+  // Estados temporales para modal de edición con autocompletado estricto
+  const [editOriginLocation, setEditOriginLocation] = useState<LocationOption | null>(() =>
+    findCatalogLocation(initialOrigin)
+  );
+  const [editDestinationLocation, setEditDestinationLocation] = useState<LocationOption | null>(() =>
+    findCatalogLocation(initialDestination)
+  );
+  const [editOriginError, setEditOriginError] = useState<string | null>(null);
+  const [editDestinationError, setEditDestinationError] = useState<string | null>(null);
   const [editDate, setEditDate] = useState<string>(initialDate);
   const [editSeats, setEditSeats] = useState<number>(initialSeats);
 
@@ -74,126 +115,97 @@ export const SearchResultsScreen: React.FC<SearchResultsScreenProps> = ({
   useEffect(() => {
     setOrigin(initialOrigin);
     setDestination(initialDestination);
+    setOriginCoords({ lat: initialOriginLat, lng: initialOriginLng });
+    setDestinationCoords({ lat: initialDestinationLat, lng: initialDestinationLng });
     setDate(initialDate);
     setSeats(initialSeats);
-    setEditOrigin(initialOrigin);
-    setEditDestination(initialDestination);
+    setEditOriginLocation(
+      findCatalogLocation(initialOrigin) ||
+        (typeof initialOriginLat === 'number' && typeof initialOriginLng === 'number'
+          ? {
+              id: 'custom-origin',
+              label: initialOrigin,
+              city: initialOrigin,
+              province: 'Argentina',
+              lat: initialOriginLat,
+              lng: initialOriginLng,
+            }
+          : null)
+    );
+    setEditDestinationLocation(
+      findCatalogLocation(initialDestination) ||
+        (typeof initialDestinationLat === 'number' && typeof initialDestinationLng === 'number'
+          ? {
+              id: 'custom-dest',
+              label: initialDestination,
+              city: initialDestination,
+              province: 'Argentina',
+              lat: initialDestinationLat,
+              lng: initialDestinationLng,
+            }
+          : null)
+    );
+    setEditOriginError(null);
+    setEditDestinationError(null);
     setEditDate(initialDate);
     setEditSeats(initialSeats);
-  }, [initialOrigin, initialDestination, initialDate, initialSeats]);
+  }, [
+    initialOrigin,
+    initialDestination,
+    initialOriginLat,
+    initialOriginLng,
+    initialDestinationLat,
+    initialDestinationLng,
+    initialDate,
+    initialSeats,
+  ]);
 
-  // Carga de viajes desde tripService
+  // Carga de viajes desde tripService (solo con sesión activa)
   useEffect(() => {
     let isMounted = true;
     async function fetchTrips() {
+      if (!hasActiveAuth) {
+        if (isMounted) {
+          setTrips([]);
+          setIsLoading(false);
+        }
+        onRequireAuth?.('Debes iniciar sesión antes de buscar viajes.');
+        return;
+      }
+
       setIsLoading(true);
       try {
         const results = await tripService.searchTrips({
           origin,
           destination,
+          originLat: originCoords.lat,
+          originLng: originCoords.lng,
+          destinationLat: destinationCoords.lat,
+          destinationLng: destinationCoords.lng,
           date,
           seats,
         });
 
         if (isMounted) {
-          // Si no hubiese resultados para la ruta exacta, proveemos resultados sugeridos de calidad
-          if (results.length > 0) {
-            setTrips(results);
-          } else {
-            setTrips([
-              {
-                id: 'trip-carlos-1',
-                driverId: 'drv-carlos-101',
-                driverName: 'Carlos M.',
-                driverRating: 4.9,
-                driverReviewsCount: 38,
-                driverVerified: true,
-                carModel: 'Toyota Corolla',
-                carColor: 'Blanco',
-                durationMinutes: 45,
-                origin,
-                destination,
-                pricePerSeat: 3500,
-                availableSeats: 2,
-                departureTime: '2026-09-17T18:30:00Z',
-                status: 'SCHEDULED',
-              },
-              {
-                id: 'trip-mariana-2',
-                driverId: 'drv-mariana-102',
-                driverName: 'Mariana G.',
-                driverRating: 5.0,
-                driverReviewsCount: 52,
-                driverVerified: true,
-                carModel: 'Peugeot 208',
-                carColor: 'Gris',
-                durationMinutes: 40,
-                origin,
-                destination,
-                pricePerSeat: 3800,
-                availableSeats: 1,
-                departureTime: '2026-09-17T19:00:00Z',
-                status: 'SCHEDULED',
-              },
-              {
-                id: 'trip-lucas-3',
-                driverId: 'drv-lucas-103',
-                driverName: 'Lucas R.',
-                driverRating: 4.8,
-                driverReviewsCount: 27,
-                driverVerified: true,
-                carModel: 'Volkswagen Gol',
-                carColor: 'Negro',
-                durationMinutes: 45,
-                origin,
-                destination,
-                pricePerSeat: 3500,
-                availableSeats: 3,
-                departureTime: '2026-09-17T19:30:00Z',
-                status: 'SCHEDULED',
-              },
-            ]);
-          }
+          setTrips(results);
         }
-      } catch {
-        if (isMounted) {
-          setTrips([
-            {
-              id: 'trip-carlos-1',
-              driverId: 'drv-carlos-101',
-              driverName: 'Carlos M.',
-              driverRating: 4.9,
-              driverReviewsCount: 38,
-              driverVerified: true,
-              carModel: 'Toyota Corolla',
-              carColor: 'Blanco',
-              durationMinutes: 45,
-              origin,
-              destination,
-              pricePerSeat: 3500,
-              availableSeats: 2,
-              departureTime: '2026-09-17T18:30:00Z',
-              status: 'SCHEDULED',
-            },
-            {
-              id: 'trip-mariana-2',
-              driverId: 'drv-mariana-102',
-              driverName: 'Mariana G.',
-              driverRating: 5.0,
-              driverReviewsCount: 52,
-              driverVerified: true,
-              carModel: 'Peugeot 208',
-              carColor: 'Gris',
-              durationMinutes: 40,
-              origin,
-              destination,
-              pricePerSeat: 3800,
-              availableSeats: 1,
-              departureTime: '2026-09-17T19:00:00Z',
-              status: 'SCHEDULED',
-            },
-          ]);
+      } catch (err: unknown) {
+        if (!isMounted) return;
+
+        if (err instanceof ApiClientError && (err.code === 'UNAUTHORIZED' || err.status === 401 || err.status === 403)) {
+          const msg = getErrorMessage(err.code, err.message);
+          setTrips([]);
+          setToast({ message: msg, type: 'error' });
+          onRequireAuth?.(msg);
+          return;
         }
+
+        const msg =
+          err instanceof ApiClientError
+            ? getErrorMessage(err.code, err.message)
+            : 'No se pudieron obtener los viajes disponibles.';
+        setTrips([]);
+        setToast({ message: msg, type: 'error' });
       } finally {
         if (isMounted) {
           setIsLoading(false);
@@ -201,11 +213,22 @@ export const SearchResultsScreen: React.FC<SearchResultsScreenProps> = ({
       }
     }
 
-    fetchTrips();
+    void fetchTrips();
     return () => {
       isMounted = false;
     };
-  }, [origin, destination, date, seats]);
+  }, [
+    origin,
+    destination,
+    originCoords.lat,
+    originCoords.lng,
+    destinationCoords.lat,
+    destinationCoords.lng,
+    date,
+    seats,
+    hasActiveAuth,
+    onRequireAuth,
+  ]);
 
   // Aplicar ordenamiento y filtros
   const sortedAndFilteredTrips = useMemo(() => {
@@ -232,10 +255,37 @@ export const SearchResultsScreen: React.FC<SearchResultsScreenProps> = ({
     }
   };
 
+  const hasEditSameLocationError = isSameLocation(editOriginLocation, editDestinationLocation);
+  const effectiveEditDestinationError =
+    editDestinationError ||
+    (hasEditSameLocationError ? 'El origen y el destino no pueden ser la misma ubicación.' : null);
+
   const handleApplyEdit = (e: React.FormEvent) => {
     e.preventDefault();
-    setOrigin(editOrigin);
-    setDestination(editDestination);
+    if (!hasActiveAuth) {
+      setIsEditModalOpen(false);
+      onRequireAuth?.('Debes iniciar sesión antes de buscar viajes.');
+      return;
+    }
+
+    if (!editOriginLocation) {
+      setEditOriginError('Seleccioná una ciudad o punto de la lista.');
+    }
+    if (!editDestinationLocation) {
+      setEditDestinationError('Seleccioná una ciudad o punto de la lista.');
+    }
+    if (!editOriginLocation || !editDestinationLocation) {
+      return;
+    }
+    if (isSameLocation(editOriginLocation, editDestinationLocation)) {
+      setEditDestinationError('El origen y el destino no pueden ser la misma ubicación.');
+      return;
+    }
+
+    setOrigin(editOriginLocation.label);
+    setDestination(editDestinationLocation.label);
+    setOriginCoords({ lat: editOriginLocation.lat, lng: editOriginLocation.lng });
+    setDestinationCoords({ lat: editDestinationLocation.lat, lng: editDestinationLocation.lng });
     setDate(editDate);
     setSeats(editSeats);
     setIsEditModalOpen(false);
@@ -277,6 +327,13 @@ export const SearchResultsScreen: React.FC<SearchResultsScreenProps> = ({
 
   return (
     <div className="min-h-screen w-full flex flex-col bg-[#F7F9FA] text-[#1A1A1A] font-sans">
+      {toast && (
+        <Toast
+          message={toast.message}
+          type={toast.type}
+          onClose={() => setToast(null)}
+        />
+      )}
       {/* Device Viewport */}
       <div className="w-full flex-1 flex flex-col max-w-2xl mx-auto relative select-none">
         {/* BEGIN: Search Results Header */}
@@ -454,7 +511,13 @@ export const SearchResultsScreen: React.FC<SearchResultsScreenProps> = ({
               return (
                 <article
                   key={trip.id}
-                  onClick={() => onSelectTripToBook(trip)}
+                  onClick={() => {
+                    if (!hasActiveAuth) {
+                      onRequireAuth?.('Debes iniciar sesión para reservar un viaje.');
+                      return;
+                    }
+                    onSelectTripToBook(trip);
+                  }}
                   className="bg-white rounded-xl p-4 shadow-[0px_2px_8px_rgba(0,0,0,0.04)] border border-gray-100/60 cursor-pointer active:scale-[0.99] transition-all hover:border-[#00A896]/40 group"
                 >
                   {/* Row 1: Time, Duration & Price */}
@@ -536,33 +599,31 @@ export const SearchResultsScreen: React.FC<SearchResultsScreenProps> = ({
               </div>
 
               <form onSubmit={handleApplyEdit} className="space-y-3 pt-3">
-                <div>
-                  <label className="text-xs font-semibold text-gray-500 block mb-1">
-                    Origen
-                  </label>
-                  <input
-                    type="text"
-                    value={editOrigin}
-                    onChange={(e) => setEditOrigin(e.target.value)}
-                    className="w-full bg-gray-50 rounded-xl px-3 py-2.5 text-sm text-gray-800 border border-gray-200 focus:border-[#00A896] focus:outline-none"
-                    placeholder="Origen del viaje"
-                    required
-                  />
-                </div>
+                <LocationAutocomplete
+                  id="edit-search-origin"
+                  label="Origen"
+                  placeholder="Ej: Palermo, CABA"
+                  iconType="origin"
+                  value={editOriginLocation}
+                  onChange={(loc) => {
+                    setEditOriginLocation(loc);
+                    setEditOriginError(null);
+                  }}
+                  error={editOriginError}
+                />
 
-                <div>
-                  <label className="text-xs font-semibold text-gray-500 block mb-1">
-                    Destino
-                  </label>
-                  <input
-                    type="text"
-                    value={editDestination}
-                    onChange={(e) => setEditDestination(e.target.value)}
-                    className="w-full bg-gray-50 rounded-xl px-3 py-2.5 text-sm text-gray-800 border border-gray-200 focus:border-[#00A896] focus:outline-none"
-                    placeholder="Destino del viaje"
-                    required
-                  />
-                </div>
+                <LocationAutocomplete
+                  id="edit-search-destination"
+                  label="Destino"
+                  placeholder="Ej: Pilar, Buenos Aires"
+                  iconType="destination"
+                  value={editDestinationLocation}
+                  onChange={(loc) => {
+                    setEditDestinationLocation(loc);
+                    setEditDestinationError(null);
+                  }}
+                  error={effectiveEditDestinationError}
+                />
 
                 <div className="grid grid-cols-2 gap-3">
                   <div>
@@ -614,7 +675,8 @@ export const SearchResultsScreen: React.FC<SearchResultsScreenProps> = ({
                   </button>
                   <button
                     type="submit"
-                    className="w-1/2 py-3 rounded-xl bg-[#00A896] hover:bg-[#008F80] text-white text-xs font-semibold shadow-sm transition cursor-pointer"
+                    disabled={!editOriginLocation || !editDestinationLocation || hasEditSameLocationError}
+                    className="w-1/2 py-3 rounded-xl bg-[#00A896] hover:bg-[#008F80] text-white text-xs font-semibold shadow-sm transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                   >
                     Actualizar
                   </button>
@@ -645,7 +707,13 @@ export const SearchResultsScreen: React.FC<SearchResultsScreenProps> = ({
             {/* Tab 2: Mis Viajes */}
             <button
               type="button"
-              onClick={onNavigateToTrips}
+              onClick={() => {
+                if (!hasActiveAuth) {
+                  onRequireAuth?.('Debes iniciar sesión para ver tus viajes.');
+                  return;
+                }
+                onNavigateToTrips();
+              }}
               className="flex flex-col items-center justify-center group cursor-pointer focus:outline-none"
             >
               <Car className="w-5 h-5 text-gray-400 group-hover:text-gray-600 transition" />
@@ -657,7 +725,13 @@ export const SearchResultsScreen: React.FC<SearchResultsScreenProps> = ({
             {/* Tab 3: Publicar */}
             <button
               type="button"
-              onClick={onNavigateToPublish}
+              onClick={() => {
+                if (!hasActiveAuth) {
+                  onRequireAuth?.('Debes iniciar sesión antes de publicar un viaje.');
+                  return;
+                }
+                onNavigateToPublish();
+              }}
               className="flex flex-col items-center justify-center group cursor-pointer focus:outline-none"
             >
               <PlusCircle className="w-5 h-5 text-gray-400 group-hover:text-gray-600 transition" />
@@ -669,7 +743,13 @@ export const SearchResultsScreen: React.FC<SearchResultsScreenProps> = ({
             {/* Tab 4: Perfil */}
             <button
               type="button"
-              onClick={onNavigateToProfile}
+              onClick={() => {
+                if (!hasActiveAuth) {
+                  onRequireAuth?.('Debes iniciar sesión para ver tu perfil.');
+                  return;
+                }
+                onNavigateToProfile();
+              }}
               className="flex flex-col items-center justify-center group cursor-pointer focus:outline-none"
             >
               <User className="w-5 h-5 text-gray-400 group-hover:text-gray-600 transition" />

@@ -2,12 +2,36 @@ import { ApiErrorResponse } from '../types/api';
 import { keysToCamelCase } from '../utils/apiHelpers';
 import { ERROR_MESSAGES, getErrorMessage } from '../utils/errorHelpers';
 
-const RAW_BASE_URL =
-  (typeof import.meta !== 'undefined' &&
-    (import.meta as unknown as { env?: Record<string, string> }).env?.VITE_API_BASE_URL) ||
-  '/api';
-const BASE_URL = RAW_BASE_URL.replace(/\/+$/, '');
+function resolveBaseUrl(): string {
+  const envUrl =
+    (typeof import.meta !== 'undefined' &&
+      (import.meta as unknown as { env?: Record<string, string> }).env?.VITE_API_BASE_URL) ||
+    '';
+
+  const trimmed = envUrl.trim().replace(/\/+$/, '');
+  if (!trimmed) {
+    return '/api';
+  }
+
+  // En entornos de vista previa remotos/HTTPS (como AI Studio), un VITE_API_BASE_URL apuntando
+  // a localhost/127.0.0.1 intentaría conectar a la PC del usuario en lugar del servidor Express.
+  if (typeof window !== 'undefined') {
+    const pageHost = window.location.hostname;
+    const isLocalPage = pageHost === 'localhost' || pageHost === '127.0.0.1';
+    const pointsToLoopback = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(trimmed);
+    if (!isLocalPage && pointsToLoopback) {
+      return '/api';
+    }
+  }
+
+  return trimmed;
+}
+
+const BASE_URL = resolveBaseUrl();
 const TOKEN_KEY = 'thumbi_auth_token';
+
+export const UNAUTHORIZED_EVENT = 'thumbi:unauthorized';
+export const AUTH_CHANGED_EVENT = 'thumbi:auth-changed';
 
 /**
  * Error estandarizado de la API que incluye código, mensaje procesado y detalles opcionales.
@@ -30,7 +54,38 @@ export class ApiClientError extends Error {
  * Obtiene el token JWT actual desde el almacenamiento local.
  */
 export function getAuthToken(): string | null {
-  return localStorage.getItem(TOKEN_KEY);
+  try {
+    return localStorage.getItem(TOKEN_KEY);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Verifica si existe un token JWT presente y no expirado en el almacenamiento local.
+ */
+export function hasValidAuthToken(): boolean {
+  const token = getAuthToken();
+  if (!token || !token.trim()) {
+    return false;
+  }
+
+  const parts = token.split('.');
+  if (parts.length === 3) {
+    try {
+      const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+      const padded = base64.padEnd(base64.length + ((4 - (base64.length % 4)) % 4), '=');
+      const decoded = JSON.parse(atob(padded)) as { exp?: unknown };
+      if (typeof decoded.exp === 'number' && decoded.exp * 1000 <= Date.now()) {
+        clearAuthToken();
+        return false;
+      }
+    } catch {
+      // Si el token no puede decodificarse como JSON JWT estándar, delegamos la validación al backend.
+    }
+  }
+
+  return true;
 }
 
 /**
@@ -38,6 +93,13 @@ export function getAuthToken(): string | null {
  */
 export function setAuthToken(token: string): void {
   localStorage.setItem(TOKEN_KEY, token);
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent<{ authenticated: boolean }>(AUTH_CHANGED_EVENT, {
+        detail: { authenticated: true },
+      })
+    );
+  }
 }
 
 /**
@@ -48,13 +110,17 @@ export function clearAuthToken(): void {
 }
 
 /**
- * Dispara el cierre de sesión y redirección ante un error de autorización (401).
+ * Dispara el cierre de sesión y redirección SPA ante un error de autorización (401).
  */
 function handleUnauthorized(): void {
   clearAuthToken();
-  // Evitar bucles si ya nos encontramos en la pantalla de autenticación
-  if (!window.location.pathname.includes('/login')) {
-    window.location.href = '/login';
+  try {
+    localStorage.removeItem('thumbi_user_profile');
+  } catch {
+    // Ignorar errores de almacenamiento
+  }
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(UNAUTHORIZED_EVENT));
   }
 }
 

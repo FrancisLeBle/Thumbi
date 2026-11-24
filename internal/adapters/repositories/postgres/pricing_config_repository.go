@@ -32,6 +32,8 @@ func (r *pricingConfigRepository) GetActive(ctx context.Context) (*domain.Platfo
 			early_cancel_fee_retention_bps,
 			late_cancel_window_hours, late_cancel_fee_retention_bps,
 			late_cancel_passenger_refund_bps, late_cancel_driver_comp_bps, late_cancel_platform_retention_bps,
+			fuel_price_per_liter, fuel_consumption_liters_per_100km,
+			toll_rate_per_station, toll_interval_km, vehicle_depreciation_per_km,
 			is_active, updated_by, created_at, updated_at
 		FROM platform_pricing_config
 		WHERE is_active = TRUE
@@ -39,9 +41,12 @@ func (r *pricingConfigRepository) GetActive(ctx context.Context) (*domain.Platfo
 	`
 
 	var (
-		cfg         domain.PlatformPricingConfig
-		currencyStr string
-		fixedFeeNum pgtype.Numeric
+		cfg                domain.PlatformPricingConfig
+		currencyStr        string
+		fixedFeeNum        pgtype.Numeric
+		fuelPriceNum       pgtype.Numeric
+		tollRateNum        pgtype.Numeric
+		depreciationNum    pgtype.Numeric
 	)
 
 	err := executor(ctx, r.db).QueryRow(ctx, query).Scan(
@@ -55,6 +60,11 @@ func (r *pricingConfigRepository) GetActive(ctx context.Context) (*domain.Platfo
 		&cfg.LateCancelPassengerRefundBps,
 		&cfg.LateCancelDriverCompBps,
 		&cfg.LateCancelPlatformRetentionBps,
+		&fuelPriceNum,
+		&cfg.FuelConsumptionLitersPer100Km,
+		&tollRateNum,
+		&cfg.TollIntervalKm,
+		&depreciationNum,
 		&cfg.IsActive,
 		&cfg.UpdatedBy,
 		&cfg.CreatedAt,
@@ -77,11 +87,20 @@ func (r *pricingConfigRepository) GetActive(ctx context.Context) (*domain.Platfo
 	if cfg.PassengerFixedFee, err = pgNumericToMoney(fixedFeeNum, cur); err != nil {
 		return nil, fmt.Errorf("error convirtiendo passenger_fixed_fee: %w", err)
 	}
+	if cfg.FuelPricePerLiter, err = pgNumericToMoney(fuelPriceNum, cur); err != nil {
+		return nil, fmt.Errorf("error convirtiendo fuel_price_per_liter: %w", err)
+	}
+	if cfg.TollRatePerStation, err = pgNumericToMoney(tollRateNum, cur); err != nil {
+		return nil, fmt.Errorf("error convirtiendo toll_rate_per_station: %w", err)
+	}
+	if cfg.VehicleDepreciationPerKm, err = pgNumericToMoney(depreciationNum, cur); err != nil {
+		return nil, fmt.Errorf("error convirtiendo vehicle_depreciation_per_km: %w", err)
+	}
 
 	return &cfg, nil
 }
 
-// UpdateActive actualiza (o inicializa si estuviese vacía) la configuración activa de monetización.
+// UpdateActive actualiza (o inicializa si estuviese vacía) la configuración activa de monetización y costos operativos.
 func (r *pricingConfigRepository) UpdateActive(ctx context.Context, cfg *domain.PlatformPricingConfig) error {
 	if err := cfg.Validate(); err != nil {
 		return err
@@ -108,8 +127,13 @@ func (r *pricingConfigRepository) UpdateActive(ctx context.Context, cfg *domain.
 		    late_cancel_passenger_refund_bps = $7,
 		    late_cancel_driver_comp_bps = $8,
 		    late_cancel_platform_retention_bps = $9,
-		    updated_by = $10,
-		    updated_at = $11
+		    fuel_price_per_liter = $10,
+		    fuel_consumption_liters_per_100km = $11,
+		    toll_rate_per_station = $12,
+		    toll_interval_km = $13,
+		    vehicle_depreciation_per_km = $14,
+		    updated_by = $15,
+		    updated_at = $16
 		WHERE is_active = TRUE
 	`
 
@@ -125,6 +149,11 @@ func (r *pricingConfigRepository) UpdateActive(ctx context.Context, cfg *domain.
 		cfg.LateCancelPassengerRefundBps,
 		cfg.LateCancelDriverCompBps,
 		cfg.LateCancelPlatformRetentionBps,
+		moneyToPGNumeric(cfg.FuelPricePerLiter),
+		cfg.FuelConsumptionLitersPer100Km,
+		moneyToPGNumeric(cfg.TollRatePerStation),
+		cfg.TollIntervalKm,
+		moneyToPGNumeric(cfg.VehicleDepreciationPerKm),
 		cfg.UpdatedBy,
 		cfg.UpdatedAt,
 	)
@@ -143,6 +172,8 @@ func (r *pricingConfigRepository) UpdateActive(ctx context.Context, cfg *domain.
 			early_cancel_fee_retention_bps,
 			late_cancel_window_hours, late_cancel_fee_retention_bps,
 			late_cancel_passenger_refund_bps, late_cancel_driver_comp_bps, late_cancel_platform_retention_bps,
+			fuel_price_per_liter, fuel_consumption_liters_per_100km,
+			toll_rate_per_station, toll_interval_km, vehicle_depreciation_per_km,
 			is_active, updated_by, created_at, updated_at
 		) VALUES (
 			$1, $2,
@@ -150,7 +181,9 @@ func (r *pricingConfigRepository) UpdateActive(ctx context.Context, cfg *domain.
 			$5,
 			$6, $7,
 			$8, $9, $10,
-			TRUE, $11, $12, $13
+			$11, $12,
+			$13, $14, $15,
+			TRUE, $16, $17, $18
 		)
 	`
 
@@ -167,6 +200,11 @@ func (r *pricingConfigRepository) UpdateActive(ctx context.Context, cfg *domain.
 		cfg.LateCancelPassengerRefundBps,
 		cfg.LateCancelDriverCompBps,
 		cfg.LateCancelPlatformRetentionBps,
+		moneyToPGNumeric(cfg.FuelPricePerLiter),
+		cfg.FuelConsumptionLitersPer100Km,
+		moneyToPGNumeric(cfg.TollRatePerStation),
+		cfg.TollIntervalKm,
+		moneyToPGNumeric(cfg.VehicleDepreciationPerKm),
 		cfg.UpdatedBy,
 		cfg.CreatedAt,
 		cfg.UpdatedAt,

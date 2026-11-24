@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useContext, useEffect, useMemo, useState } from 'react';
 import {
   Calendar,
   Car,
@@ -15,10 +15,22 @@ import {
 } from 'lucide-react';
 import { useTripContext } from '../context/TripContext';
 import { useToast } from '../context/ToastContext';
-import { tripService } from '../services/tripService';
-import { ApiClientError } from '../services/apiClient';
+import { UserContext } from '../context/UserContext';
+import { ApiClientError, hasValidAuthToken } from '../services/apiClient';
+import { bookingService } from '../services/bookingService';
+import type { PlatformPricingConfig } from '../types';
 import { getErrorMessage } from '../utils/errorHelpers';
+import {
+  calculateSuggestedTripPricing,
+  estimateRoadDistanceKm,
+} from '../utils/pricingHelpers';
 import { Toast } from '../components/Toast';
+import { LocationAutocomplete } from '../components/LocationAutocomplete';
+import {
+  LocationOption,
+  findCatalogLocation,
+  isSameLocation,
+} from '../services/locationService';
 
 export interface PublishTripScreenProps {
   onBack?: () => void;
@@ -27,6 +39,8 @@ export interface PublishTripScreenProps {
   onNavigateToTrips?: () => void;
   onNavigateToHome?: () => void;
   onNavigateToProfile?: () => void;
+  onNavigateToAddVehicle?: () => void;
+  onRequireAuth?: (message?: string) => void;
   userVehicle?: {
     model: string;
     plate: string;
@@ -41,21 +55,72 @@ export const PublishTripScreen: React.FC<PublishTripScreenProps> = ({
   onNavigateToTrips,
   onNavigateToHome,
   onNavigateToProfile,
-  userVehicle = {
-    model: 'Toyota Corolla',
-    plate: 'AA 123 CD',
-    color: 'Blanco',
-  },
+  onNavigateToAddVehicle,
+  onRequireAuth,
+  userVehicle,
 }) => {
   const { publishTrip, isLoading: isTripContextLoading } = useTripContext();
   const { showToast: showGlobalToast } = useToast();
+  const userCtx = useContext(UserContext);
+  const hasActiveAuth = (userCtx ? userCtx.isAuthenticated : true) && hasValidAuthToken();
 
-  // Estado local para los campos del formulario
-  const [origin, setOrigin] = useState<string>('Palermo, CABA');
-  const [destination, setDestination] = useState<string>('Pilar, Buenos Aires');
+  // Estado local para los campos del formulario con ubicación validada
+  const [originLocation, setOriginLocation] = useState<LocationOption | null>(() =>
+    findCatalogLocation('caba-palermo-plaza-italia')
+  );
+  const [destinationLocation, setDestinationLocation] = useState<LocationOption | null>(() =>
+    findCatalogLocation('gba-pilar-palmas')
+  );
+  const [originError, setOriginError] = useState<string | null>(null);
+  const [destinationError, setDestinationError] = useState<string | null>(null);
   const [dateTime, setDateTime] = useState<string>('2026-09-17T18:30');
   const [seats, setSeats] = useState<number>(3);
-  const [pricePerSeat, setPricePerSeat] = useState<number>(3500);
+  const [pricingConfig, setPricingConfig] = useState<PlatformPricingConfig | null>(null);
+  const [hasManuallyEditedPrice, setHasManuallyEditedPrice] = useState<boolean>(false);
+  const [pricePerSeat, setPricePerSeat] = useState<number>(() => {
+    const initOrig = findCatalogLocation('caba-palermo-plaza-italia');
+    const initDest = findCatalogLocation('gba-pilar-palmas');
+    if (initOrig && initDest) {
+      const km = estimateRoadDistanceKm(initOrig.lat, initOrig.lng, initDest.lat, initDest.lng);
+      return calculateSuggestedTripPricing(km, 3).recommendedPrice;
+    }
+    return 1500;
+  });
+
+  // Cargar configuración activa de tarifas (nafta, consumo, peajes y desgaste/km) desde el backend sin redeploy
+  useEffect(() => {
+    let isMounted = true;
+    bookingService
+      .getPricingConfig()
+      .then((cfg) => {
+        if (isMounted) setPricingConfig(cfg);
+      })
+      .catch(() => {
+        // Fallback silencioso a valores base si aún no hay respuesta
+      });
+    return () => {
+      isMounted = false;
+    };
+  }, []);
+
+  const pricingEstimate = useMemo(() => {
+    if (!originLocation || !destinationLocation || isSameLocation(originLocation, destinationLocation)) {
+      return null;
+    }
+    const km = estimateRoadDistanceKm(
+      originLocation.lat,
+      originLocation.lng,
+      destinationLocation.lat,
+      destinationLocation.lng
+    );
+    return calculateSuggestedTripPricing(km, seats, pricingConfig);
+  }, [originLocation, destinationLocation, seats, pricingConfig]);
+
+  useEffect(() => {
+    if (!hasManuallyEditedPrice && pricingEstimate) {
+      setPricePerSeat(pricingEstimate.recommendedPrice);
+    }
+  }, [hasManuallyEditedPrice, pricingEstimate]);
 
   // Estados de control UI y publicación exitosa
   const [isPublished, setIsPublished] = useState<boolean>(false);
@@ -94,14 +159,53 @@ export const PublishTripScreen: React.FC<PublishTripScreenProps> = ({
   };
 
   const isBusy = isLoading || isTripContextLoading;
+  const hasRegisteredVehicle = Boolean(userVehicle && userVehicle.model && userVehicle.plate);
+  const hasSameLocationError = isSameLocation(originLocation, destinationLocation);
+  const effectiveDestinationError =
+    destinationError ||
+    (hasSameLocationError ? 'El origen y el destino no pueden ser la misma ubicación.' : null);
+  const canSubmitPublish = Boolean(
+    hasRegisteredVehicle && originLocation && destinationLocation && !hasSameLocationError && pricePerSeat > 0
+  );
 
   const handlePublish = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     if (isBusy) return;
 
-    if (!origin.trim() || !destination.trim()) {
+    if (!hasActiveAuth) {
+      const authMsg = 'Debes iniciar sesión antes de publicar un viaje.';
+      setToast({ message: authMsg, type: 'error' });
+      showGlobalToast(authMsg, 'error');
+      onRequireAuth?.(authMsg);
+      return;
+    }
+
+    if (!userVehicle) {
+      const vehMsg = 'Debes registrar un vehículo antes de publicar un viaje.';
+      setToast({ message: vehMsg, type: 'error' });
+      showGlobalToast(vehMsg, 'error');
+      return;
+    }
+
+    if (!originLocation) {
+      setOriginError('Seleccioná una ciudad o punto de la lista.');
+    }
+    if (!destinationLocation) {
+      setDestinationError('Seleccioná una ciudad o punto de la lista.');
+    }
+
+    if (!originLocation || !destinationLocation) {
       setToast({
-        message: 'Por favor, ingresa el origen y el destino.',
+        message: 'Seleccioná un origen y un destino válidos de la lista.',
+        type: 'error',
+      });
+      return;
+    }
+
+    if (isSameLocation(originLocation, destinationLocation)) {
+      setDestinationError('El origen y el destino no pueden ser la misma ubicación.');
+      setToast({
+        message: 'El origen y el destino deben ser ubicaciones diferentes.',
         type: 'error',
       });
       return;
@@ -118,8 +222,8 @@ export const PublishTripScreen: React.FC<PublishTripScreenProps> = ({
     setIsLoading(true);
 
     const tripData = {
-      origin: origin.trim(),
-      destination: destination.trim(),
+      origin: originLocation.label,
+      destination: destinationLocation.label,
       dateTime,
       seats,
       pricePerSeat,
@@ -138,10 +242,16 @@ export const PublishTripScreen: React.FC<PublishTripScreenProps> = ({
         // fallback
       }
 
-      // Invocamos publishTrip de TripContext con rol 'driver'
+      const activeUser = userCtx?.user;
+
+      // Invocamos publishTrip de TripContext con rol 'driver' y coordenadas exactas
       await publishTrip({
-        origin: tripData.origin,
-        destination: tripData.destination,
+        origin: originLocation.label,
+        destination: destinationLocation.label,
+        originLat: originLocation.lat,
+        originLng: originLocation.lng,
+        destinationLat: destinationLocation.lat,
+        destinationLng: destinationLocation.lng,
         date: datePart,
         time: timePart,
         price: tripData.pricePerSeat,
@@ -150,26 +260,13 @@ export const PublishTripScreen: React.FC<PublishTripScreenProps> = ({
         role: 'driver',
         status: 'SCHEDULED',
         driver: {
-          name: 'Juan Francisco Lorusso',
+          name: activeUser?.name || 'Conductor',
           vehicle: `${userVehicle.model} • ${userVehicle.plate}`,
-          rating: 4.9,
-          reviewsCount: 38,
-          verified: true,
+          rating: activeUser?.rating ?? 0,
+          reviewsCount: activeUser?.reviewsCount ?? 0,
+          verified: activeUser?.isVerified ?? false,
         },
       });
-
-      try {
-        const departureIso = new Date(dateTime).toISOString();
-        await tripService.createTrip({
-          origin: tripData.origin,
-          destination: tripData.destination,
-          pricePerSeat: tripData.pricePerSeat,
-          availableSeats: tripData.seats,
-          departureTime: departureIso,
-        });
-      } catch {
-        // Tolerancia a fallos en servicio complementario
-      }
 
       setPublishedTrip(tripData);
       setIsPublished(true);
@@ -180,24 +277,35 @@ export const PublishTripScreen: React.FC<PublishTripScreenProps> = ({
       });
       showGlobalToast(successMessage, 'success');
     } catch (err: unknown) {
-      let message = '¡Viaje publicado exitosamente!';
+      let message = 'No se pudo publicar el viaje. Inténtalo nuevamente.';
       if (err instanceof ApiClientError) {
         message = getErrorMessage(err.code, err.message);
+      } else if (err instanceof Error && err.message) {
+        message = err.message;
       }
 
-      setPublishedTrip(tripData);
-      setIsPublished(true);
       setToast({
         message,
-        type: 'success',
+        type: 'error',
       });
-      showGlobalToast(message, 'success');
+      showGlobalToast(message, 'error');
+
+      if (
+        err instanceof ApiClientError &&
+        (err.code === 'UNAUTHORIZED' || err.status === 401 || err.status === 403)
+      ) {
+        onRequireAuth?.(message);
+      }
     } finally {
       setIsLoading(false);
     }
   };
 
   const handleManageTrips = () => {
+    if (!hasActiveAuth) {
+      onRequireAuth?.('Debes iniciar sesión para gestionar tus viajes.');
+      return;
+    }
     if (onTripCreated) {
       onTripCreated();
     } else if (onNavigateToTrips) {
@@ -206,6 +314,10 @@ export const PublishTripScreen: React.FC<PublishTripScreenProps> = ({
   };
 
   const handleGoHome = () => {
+    if (!hasActiveAuth) {
+      onRequireAuth?.('Debes iniciar sesión para continuar.');
+      return;
+    }
     if (onNavigateToHome) {
       onNavigateToHome();
     } else if (onBack) {
@@ -214,6 +326,10 @@ export const PublishTripScreen: React.FC<PublishTripScreenProps> = ({
   };
 
   const handleNavigateSearch = () => {
+    if (!hasActiveAuth) {
+      onRequireAuth?.('Debes iniciar sesión antes de buscar viajes.');
+      return;
+    }
     if (onNavigateToSearch) {
       onNavigateToSearch();
     } else if (onNavigateToHome) {
@@ -224,6 +340,10 @@ export const PublishTripScreen: React.FC<PublishTripScreenProps> = ({
   };
 
   const handleNavigateTrips = () => {
+    if (!hasActiveAuth) {
+      onRequireAuth?.('Debes iniciar sesión para ver tus viajes.');
+      return;
+    }
     if (onNavigateToTrips) {
       onNavigateToTrips();
     } else if (onTripCreated) {
@@ -232,14 +352,18 @@ export const PublishTripScreen: React.FC<PublishTripScreenProps> = ({
   };
 
   const handleNavigateProfile = () => {
+    if (!hasActiveAuth) {
+      onRequireAuth?.('Debes iniciar sesión para ver tu perfil.');
+      return;
+    }
     if (onNavigateToProfile) {
       onNavigateToProfile();
     }
   };
 
   const displayTrip = publishedTrip || {
-    origin,
-    destination,
+    origin: originLocation?.label || 'Palermo (Plaza Italia)',
+    destination: destinationLocation?.label || 'Pilar (Km 50 / Palmas del Pilar)',
     dateTime,
     seats,
     pricePerSeat,
@@ -348,7 +472,7 @@ export const PublishTripScreen: React.FC<PublishTripScreenProps> = ({
                   <div className="flex items-center space-x-2.5">
                     <Car className="w-4 h-4 text-slate-400 shrink-0 stroke-2" />
                     <span className="text-[#6B7280] text-[13px]">
-                      {userVehicle.model} • {userVehicle.plate}
+                      {userVehicle ? `${userVehicle.model} • ${userVehicle.plate}` : 'Vehículo registrado'}
                     </span>
                   </div>
                 </div>
@@ -417,55 +541,43 @@ export const PublishTripScreen: React.FC<PublishTripScreenProps> = ({
               >
                 {/* BEGIN: MainRideDetailsCard */}
                 <section
-                  className="bg-white rounded-2xl border border-[#EBF0F2] shadow-[0_2px_12px_rgba(0,0,0,0.035)] overflow-hidden"
+                  className="bg-white rounded-2xl border border-[#EBF0F2] shadow-[0_2px_12px_rgba(0,0,0,0.035)] overflow-visible"
                   data-purpose="ride-inputs-card"
                 >
                   {/* Input Row 1: Origen */}
-                  <div className="px-4 py-3.5 flex items-start space-x-3 transition-colors hover:bg-gray-50/50">
-                    <div className="pt-1.5 flex items-center justify-center">
-                      <span className="w-2.5 h-2.5 rounded-full bg-[#00A896] block ring-4 ring-[#00A896]/15" />
-                    </div>
-                    <div className="flex-1 min-w-0">
-                      <label
-                        htmlFor="publish-origin-input"
-                        className="block text-[11px] font-semibold text-[#6B7280] tracking-wider uppercase"
-                      >
-                        ORIGEN
-                      </label>
-                      <input
-                        id="publish-origin-input"
-                        className="w-full p-0 mt-0.5 text-[15px] font-medium text-[#1A1A1A] border-0 focus:ring-0 focus:outline-none placeholder-[#6B7280] bg-transparent"
-                        placeholder="Ej: Palermo, CABA"
-                        type="text"
-                        value={origin}
-                        onChange={(e) => setOrigin(e.target.value)}
-                      />
-                    </div>
+                  <div className="px-4 py-3">
+                    <LocationAutocomplete
+                      id="publish-origin-input"
+                      label="ORIGEN"
+                      placeholder="Ej: Palermo, CABA"
+                      iconType="origin"
+                      variant="inline"
+                      value={originLocation}
+                      onChange={(loc) => {
+                        setOriginLocation(loc);
+                        setOriginError(null);
+                      }}
+                      error={originError}
+                    />
                   </div>
 
                   <div className="border-t border-[#F0F3F5] mx-4" />
 
                   {/* Input Row 2: Destino */}
-                  <div className="px-4 py-3.5 flex items-start space-x-3 transition-colors hover:bg-gray-50/50">
-                    <div className="pt-1.5 flex items-center justify-center">
-                      <span className="w-2.5 h-2.5 rounded-full bg-[#E63946] block ring-4 ring-[#E63946]/15" />
-                    </div>
-                    <div className="flex-1 min-w-0">
-                      <label
-                        htmlFor="publish-destination-input"
-                        className="block text-[11px] font-semibold text-[#6B7280] tracking-wider uppercase"
-                      >
-                        DESTINO
-                      </label>
-                      <input
-                        id="publish-destination-input"
-                        className="w-full p-0 mt-0.5 text-[15px] font-medium text-[#1A1A1A] border-0 focus:ring-0 focus:outline-none placeholder-[#6B7280] bg-transparent"
-                        placeholder="Ej: Pilar, Buenos Aires"
-                        type="text"
-                        value={destination}
-                        onChange={(e) => setDestination(e.target.value)}
-                      />
-                    </div>
+                  <div className="px-4 py-3">
+                    <LocationAutocomplete
+                      id="publish-destination-input"
+                      label="DESTINO"
+                      placeholder="Ej: Pilar, Buenos Aires"
+                      iconType="destination"
+                      variant="inline"
+                      value={destinationLocation}
+                      onChange={(loc) => {
+                        setDestinationLocation(loc);
+                        setDestinationError(null);
+                      }}
+                      error={effectiveDestinationError}
+                    />
                   </div>
 
                   <div className="border-t border-[#F0F3F5] mx-4" />
@@ -556,9 +668,20 @@ export const PublishTripScreen: React.FC<PublishTripScreenProps> = ({
                           PRECIO POR LUGAR
                         </label>
                         {/* Suggested Price Range Badge */}
-                        <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold bg-[#E6F7F5] text-[#00A896]">
-                          Sugerido: $3.200 - $3.800
-                        </span>
+                        {pricingEstimate && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setHasManuallyEditedPrice(false);
+                              setPricePerSeat(pricingEstimate.recommendedPrice);
+                            }}
+                            title="Aplicar precio sugerido"
+                            className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold bg-[#E6F7F5] text-[#00A896] hover:bg-[#d1f2ed] transition-colors cursor-pointer"
+                          >
+                            Sugerido: ${pricingEstimate.minSuggested.toLocaleString('es-AR')} - $
+                            {pricingEstimate.maxCapPrice.toLocaleString('es-AR')}
+                          </button>
+                        )}
                       </div>
 
                       <div className="mt-1 flex items-baseline space-x-1.5">
@@ -570,13 +693,32 @@ export const PublishTripScreen: React.FC<PublishTripScreenProps> = ({
                           min="500"
                           max="50000"
                           value={pricePerSeat}
-                          onChange={(e) => setPricePerSeat(Number(e.target.value) || 0)}
+                          onChange={(e) => {
+                            setHasManuallyEditedPrice(true);
+                            setPricePerSeat(Number(e.target.value) || 0);
+                          }}
                           className="w-24 p-0 text-[18px] font-bold text-[#1A1A1A] tracking-tight border-0 focus:ring-0 focus:outline-none bg-transparent"
                         />
                         <span className="text-[12px] text-[#6B7280] font-normal">
                           por pasajero
                         </span>
                       </div>
+
+                      {pricingEstimate && (
+                        <p className="mt-1.5 text-[11px] text-[#6B7280]">
+                          ~{pricingEstimate.distanceKm} km • Incluye nafta
+                          {pricingEstimate.tollCost > 0 ? ', peajes' : ''}
+                          {pricingEstimate.depreciationPerKm > 0 ? ' y desgaste vehicular' : ''} (tope máx. $
+                          {pricingEstimate.maxCapPrice.toLocaleString('es-AR')})
+                        </p>
+                      )}
+
+                      {pricingEstimate && pricePerSeat > pricingEstimate.maxCapPrice && (
+                        <p className="mt-1 text-[11px] font-medium text-amber-700">
+                          Supera el tope sugerido de gastos compartidos ($
+                          {pricingEstimate.maxCapPrice.toLocaleString('es-AR')}). Toca el sugerido para ajustarlo.
+                        </p>
+                      )}
                     </div>
                   </div>
                 </section>
@@ -584,21 +726,42 @@ export const PublishTripScreen: React.FC<PublishTripScreenProps> = ({
 
                 {/* BEGIN: VehicleSelectorCard */}
                 <section
-                  className="bg-white rounded-2xl border border-[#EBF0F2] shadow-[0_2px_12px_rgba(0,0,0,0.035)] px-4 py-3.5 flex items-center justify-between cursor-pointer active:scale-[0.985] transition-all"
+                  onClick={() => {
+                    if (!userVehicle) {
+                      if (onNavigateToAddVehicle) {
+                        onNavigateToAddVehicle();
+                      } else if (onNavigateToProfile) {
+                        onNavigateToProfile();
+                      }
+                    }
+                  }}
+                  className={`bg-white rounded-2xl border shadow-[0_2px_12px_rgba(0,0,0,0.035)] px-4 py-3.5 flex items-center justify-between cursor-pointer active:scale-[0.985] transition-all ${
+                    userVehicle ? 'border-[#EBF0F2]' : 'border-amber-200 bg-amber-50/40'
+                  }`}
                   data-purpose="vehicle-selection-card"
                 >
                   <div className="flex items-center space-x-3 min-w-0">
                     {/* Car Icon in Soft Primary Tint Background */}
-                    <div className="w-10 h-10 rounded-xl bg-[#E6F7F5] flex items-center justify-center text-[#00A896] shrink-0">
+                    <div
+                      className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                        userVehicle ? 'bg-[#E6F7F5] text-[#00A896]' : 'bg-amber-100 text-amber-700'
+                      }`}
+                    >
                       <Car className="w-5 h-5 stroke-2" />
                     </div>
                     <div className="min-w-0">
                       <span className="block text-[11px] font-semibold uppercase tracking-wider text-[#6B7280]">
-                        VEHÍCULO REGISTRADO
+                        {userVehicle ? 'VEHÍCULO REGISTRADO' : 'VEHÍCULO REQUERIDO'}
                       </span>
-                      <p className="text-[14.5px] font-bold text-[#1A1A1A] truncate tracking-tight">
-                        {userVehicle.model} • {userVehicle.plate}
-                      </p>
+                      {userVehicle ? (
+                        <p className="text-[14.5px] font-bold text-[#1A1A1A] truncate tracking-tight">
+                          {userVehicle.model} • {userVehicle.plate}
+                        </p>
+                      ) : (
+                        <p className="text-[13.5px] font-semibold text-amber-800 truncate tracking-tight">
+                          Aún no registraste un vehículo. Toca para agregar uno.
+                        </p>
+                      )}
                     </div>
                   </div>
                   {/* Right Chevron Indicator */}
@@ -624,9 +787,9 @@ export const PublishTripScreen: React.FC<PublishTripScreenProps> = ({
                 <button
                   id="publish-submit-trip-btn"
                   type="button"
-                  disabled={isBusy}
+                  disabled={isBusy || !canSubmitPublish}
                   onClick={handlePublish}
-                  className="w-full h-[52px] bg-[#00A896] hover:bg-[#009282] active:bg-[#007f71] text-white font-bold text-[16px] rounded-xl shadow-[0_4px_14px_rgba(0,168,150,0.35)] flex items-center justify-center transition-all duration-150 active:scale-[0.985] cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+                  className="w-full h-[52px] bg-[#00A896] hover:bg-[#009282] active:bg-[#007f71] text-white font-bold text-[16px] rounded-xl shadow-[0_4px_14px_rgba(0,168,150,0.35)] flex items-center justify-center transition-all duration-150 active:scale-[0.985] cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   {isBusy ? (
                     <span className="flex items-center gap-2">

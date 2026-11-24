@@ -124,6 +124,7 @@ func main() {
 		pricingCalculator,
 		bookingRepo,
 		escrowRepo,
+		pricingConfigRepo,
 	)
 	settlementService := services.NewSettlementService(
 		escrowRepo,

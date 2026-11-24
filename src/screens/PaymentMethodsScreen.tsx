@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ChevronLeft,
   Landmark,
@@ -11,7 +11,9 @@ import {
   ChevronRight,
   ShieldCheck,
   AlertCircle,
+  Loader2,
 } from 'lucide-react';
+import { apiClient } from '../services/apiClient';
 
 export interface PaymentMethodsScreenProps {
   onBack: () => void;
@@ -38,31 +40,13 @@ interface SavedCard {
 }
 
 export const PaymentMethodsScreen: React.FC<PaymentMethodsScreenProps> = ({ onBack }) => {
-  // Cuentas para cobro (Conductor)
-  const [payoutAccounts, setPayoutAccounts] = useState<PayoutAccount[]>([
-    {
-      id: 'payout-1',
-      name: 'Mercado Pago / CBU',
-      alias: 'thumbi.conductor.mp',
-      cvuMasked: '•••• 9281',
-      bankName: 'Banco Industrial',
-      isPrimary: true,
-      isVerified: true,
-    },
-  ]);
+  // Cuentas para cobro (Conductor) - inicia vacío para cuentas nuevas
+  const [payoutAccounts, setPayoutAccounts] = useState<PayoutAccount[]>([]);
 
-  // Tarjetas para pagar reservas (Pasajero)
-  const [savedCards, setSavedCards] = useState<SavedCard[]>([
-    {
-      id: 'card-1',
-      brand: 'VISA',
-      type: 'Visa Débito',
-      lastFour: '4821',
-      expiry: '09/27',
-      holder: 'JUAN F LORUSSO',
-      isDefault: true,
-    },
-  ]);
+  // Tarjetas para pagar reservas (Pasajero) - inicia vacío para cuentas nuevas
+  const [savedCards, setSavedCards] = useState<SavedCard[]>([]);
+  const [isLoadingMethods, setIsLoadingMethods] = useState<boolean>(true);
+  const [isSaving, setIsSaving] = useState<boolean>(false);
 
   // Estados de Modales
   const [isAddPayoutOpen, setIsAddPayoutOpen] = useState<boolean>(false);
@@ -83,6 +67,28 @@ export const PaymentMethodsScreen: React.FC<PaymentMethodsScreenProps> = ({ onBa
   // Toast feedback
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
+  useEffect(() => {
+    let active = true;
+    apiClient
+      .get<{ payoutAccounts?: PayoutAccount[]; savedCards?: SavedCard[] }>('/v1/payment-methods')
+      .then((res) => {
+        if (!active) return;
+        setPayoutAccounts(Array.isArray(res?.payoutAccounts) ? res.payoutAccounts : []);
+        setSavedCards(Array.isArray(res?.savedCards) ? res.savedCards : []);
+      })
+      .catch(() => {
+        if (!active) return;
+        setPayoutAccounts([]);
+        setSavedCards([]);
+      })
+      .finally(() => {
+        if (active) setIsLoadingMethods(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const showToast = (msg: string) => {
     setToastMessage(msg);
     setTimeout(() => {
@@ -90,55 +96,70 @@ export const PaymentMethodsScreen: React.FC<PaymentMethodsScreenProps> = ({ onBa
     }, 3200);
   };
 
-  const handleAddPayoutSubmit = (e: React.FormEvent) => {
+  const handleAddPayoutSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newCbu.trim()) return;
+    if (!newCbu.trim() || isSaving) return;
 
-    const lastFour = newCbu.trim().slice(-4) || '1234';
-    const newAccount: PayoutAccount = {
-      id: `payout-${Date.now()}`,
-      name: `${newBank} / Cuenta`,
-      alias: newAlias.trim().toLowerCase() || 'thumbi.cobro.nuevo',
-      cvuMasked: `•••• ${lastFour}`,
-      bankName: newBank,
-      isPrimary: false,
-      isVerified: true,
-    };
+    setIsSaving(true);
+    try {
+      const res = await apiClient.post<{ account?: PayoutAccount; payoutAccounts?: PayoutAccount[] }>(
+        '/v1/payment-methods/payout',
+        {
+          alias: newAlias.trim().toLowerCase() || 'thumbi.cobro',
+          cbu: newCbu.trim(),
+          bank_name: newBank,
+        }
+      );
 
-    setPayoutAccounts((prev) => [...prev, newAccount]);
-    setIsAddPayoutOpen(false);
-    setNewAlias('');
-    setNewCbu('');
-    showToast('Cuenta de cobro vinculada y verificada');
+      if (Array.isArray(res?.payoutAccounts)) {
+        setPayoutAccounts(res.payoutAccounts);
+      } else if (res?.account) {
+        setPayoutAccounts((prev) => [...prev, res.account!]);
+      }
+
+      setIsAddPayoutOpen(false);
+      setNewAlias('');
+      setNewCbu('');
+      showToast('Cuenta de cobro vinculada y verificada');
+    } catch {
+      showToast('No se pudo vincular la cuenta de cobro. Inténtalo nuevamente.');
+    } finally {
+      setIsSaving(false);
+    }
   };
 
-  const handleAddCardSubmit = (e: React.FormEvent) => {
+  const handleAddCardSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newCardNumber.trim()) return;
+    if (!newCardNumber.trim() || isSaving) return;
 
-    const cleanNum = newCardNumber.replace(/\s+/g, '');
-    const lastFour = cleanNum.slice(-4) || '7890';
-    const isMaster = cleanNum.startsWith('5');
-    const brand = isMaster ? 'MASTERCARD' : 'VISA';
-    const type = `${isMaster ? 'Mastercard' : 'Visa'} Crédito`;
+    setIsSaving(true);
+    try {
+      const res = await apiClient.post<{ card?: SavedCard; savedCards?: SavedCard[] }>(
+        '/v1/payment-methods/card',
+        {
+          card_number: newCardNumber,
+          holder: newCardHolder,
+          expiry: newCardExpiry || '12/28',
+        }
+      );
 
-    const newCard: SavedCard = {
-      id: `card-${Date.now()}`,
-      brand,
-      type,
-      lastFour,
-      expiry: newCardExpiry || '12/28',
-      holder: newCardHolder.toUpperCase() || 'USUARIO THUMBI',
-      isDefault: false,
-    };
+      if (Array.isArray(res?.savedCards)) {
+        setSavedCards(res.savedCards);
+      } else if (res?.card) {
+        setSavedCards((prev) => [...prev, res.card!]);
+      }
 
-    setSavedCards((prev) => [...prev, newCard]);
-    setIsAddCardOpen(false);
-    setNewCardNumber('');
-    setNewCardHolder('');
-    setNewCardExpiry('');
-    setNewCardCvc('');
-    showToast('Tarjeta de pago registrada con éxito');
+      setIsAddCardOpen(false);
+      setNewCardNumber('');
+      setNewCardHolder('');
+      setNewCardExpiry('');
+      setNewCardCvc('');
+      showToast('Tarjeta de pago registrada con éxito');
+    } catch {
+      showToast('No se pudo registrar la tarjeta. Inténtalo nuevamente.');
+    } finally {
+      setIsSaving(false);
+    }
   };
 
   return (
@@ -191,48 +212,62 @@ export const PaymentMethodsScreen: React.FC<PaymentMethodsScreenProps> = ({ onBa
           </div>
 
           <div className="space-y-3">
-            {payoutAccounts.map((account) => (
-              <div
-                key={account.id}
-                className="bg-white rounded-2xl p-4 border border-slate-100 shadow-[0_2px_8px_rgba(0,0,0,0.03)] flex flex-col space-y-3 transition-all"
-              >
-                <div className="flex items-start justify-between">
-                  <div className="flex items-center space-x-3.5">
-                    {/* Bank Icon Badge */}
-                    <div className="w-11 h-11 rounded-xl bg-[#E6F7F5] flex items-center justify-center text-[#00A896] flex-shrink-0">
-                      <Landmark className="w-5 h-5 stroke-[2]" />
+            {isLoadingMethods ? (
+              <div className="bg-white rounded-2xl p-5 border border-slate-100 flex items-center justify-center text-xs text-[#6B7280] gap-2">
+                <Loader2 className="w-4 h-4 animate-spin text-[#00A896]" />
+                <span>Cargando cuentas de cobro...</span>
+              </div>
+            ) : payoutAccounts.length === 0 ? (
+              <div className="bg-white rounded-2xl p-5 border border-slate-100 text-center space-y-1.5">
+                <Landmark className="w-7 h-7 text-slate-300 mx-auto" />
+                <p className="text-xs font-medium text-[#6B7280]">
+                  Aún no tienes cuentas de cobro vinculadas.
+                </p>
+              </div>
+            ) : (
+              payoutAccounts.map((account) => (
+                <div
+                  key={account.id}
+                  className="bg-white rounded-2xl p-4 border border-slate-100 shadow-[0_2px_8px_rgba(0,0,0,0.03)] flex flex-col space-y-3 transition-all"
+                >
+                  <div className="flex items-start justify-between">
+                    <div className="flex items-center space-x-3.5">
+                      {/* Bank Icon Badge */}
+                      <div className="w-11 h-11 rounded-xl bg-[#E6F7F5] flex items-center justify-center text-[#00A896] flex-shrink-0">
+                        <Landmark className="w-5 h-5 stroke-[2]" />
+                      </div>
+                      <div className="space-y-0.5">
+                        <h3 className="text-[15px] font-bold text-[#1A1A1A] leading-snug">
+                          {account.name}
+                        </h3>
+                        <p className="text-[13px] text-[#6B7280] font-normal leading-tight">
+                          Alias: <span className="font-medium text-slate-700">{account.alias}</span>
+                        </p>
+                      </div>
                     </div>
-                    <div className="space-y-0.5">
-                      <h3 className="text-[15px] font-bold text-[#1A1A1A] leading-snug">
-                        {account.name}
-                      </h3>
-                      <p className="text-[13px] text-[#6B7280] font-normal leading-tight">
-                        Alias: <span className="font-medium text-slate-700">{account.alias}</span>
-                      </p>
-                    </div>
+
+                    {/* Principal Badge */}
+                    {account.isPrimary && (
+                      <span className="inline-flex items-center px-2.5 py-1 rounded-full text-[11px] font-semibold bg-[#E6F7F5] text-[#00A896]">
+                        Principal
+                      </span>
+                    )}
                   </div>
 
-                  {/* Principal Badge */}
-                  {account.isPrimary && (
-                    <span className="inline-flex items-center px-2.5 py-1 rounded-full text-[11px] font-semibold bg-[#E6F7F5] text-[#00A896]">
-                      Principal
+                  <div className="border-t border-slate-100 pt-2.5 flex items-center justify-between">
+                    <span className="text-[12px] text-[#6B7280]">
+                      CVU: {account.cvuMasked} • {account.bankName}
                     </span>
-                  )}
+                    {account.isVerified && (
+                      <span className="inline-flex items-center text-[12px] font-semibold text-[#00A896]">
+                        Verificado
+                        <Check className="w-3.5 h-3.5 ml-1 stroke-[3]" />
+                      </span>
+                    )}
+                  </div>
                 </div>
-
-                <div className="border-t border-slate-100 pt-2.5 flex items-center justify-between">
-                  <span className="text-[12px] text-[#6B7280]">
-                    CVU: {account.cvuMasked} • {account.bankName}
-                  </span>
-                  {account.isVerified && (
-                    <span className="inline-flex items-center text-[12px] font-semibold text-[#00A896]">
-                      Verificado
-                      <Check className="w-3.5 h-3.5 ml-1 stroke-[3]" />
-                    </span>
-                  )}
-                </div>
-              </div>
-            ))}
+              ))
+            )}
           </div>
 
           {/* Botón: + Agregar CBU/CVU para cobro */}
@@ -259,41 +294,55 @@ export const PaymentMethodsScreen: React.FC<PaymentMethodsScreenProps> = ({ onBa
           </div>
 
           <div className="space-y-3">
-            {savedCards.map((card) => (
-              <div
-                key={card.id}
-                onClick={() => setSelectedCardDetail(card)}
-                className="bg-white rounded-2xl p-4 border border-slate-100 shadow-[0_2px_8px_rgba(0,0,0,0.03)] flex items-center justify-between active:bg-slate-50 hover:bg-[#F9FBFC] transition-colors cursor-pointer group"
-              >
-                <div className="flex items-center space-x-3.5">
-                  {/* Card Icon Badge */}
-                  <div className="w-11 h-11 rounded-xl bg-slate-50 border border-slate-100 flex items-center justify-center text-[#03658C] flex-shrink-0">
-                    <CreditCard className="w-5 h-5 stroke-[2]" />
-                  </div>
-                  <div className="space-y-0.5">
-                    <div className="flex items-center space-x-2">
-                      <h3 className="text-[15px] font-bold text-[#1A1A1A] leading-snug">
-                        {card.type}
-                      </h3>
-                      <span className="text-[10px] font-bold text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded">
-                        {card.brand}
-                      </span>
-                    </div>
-                    <p className="text-[13px] text-[#6B7280] font-normal leading-tight">
-                      •••• {card.lastFour}{' '}
-                      <span className="text-[11px] text-slate-400 ml-1.5">
-                        Vence {card.expiry}
-                      </span>
-                    </p>
-                  </div>
-                </div>
-
-                {/* Chevron Right */}
-                <div className="w-8 h-8 rounded-full bg-slate-50/80 flex items-center justify-center text-slate-400 group-hover:text-[#00A896] transition-colors">
-                  <ChevronRight className="w-4 h-4 stroke-[2.3]" />
-                </div>
+            {isLoadingMethods ? (
+              <div className="bg-white rounded-2xl p-5 border border-slate-100 flex items-center justify-center text-xs text-[#6B7280] gap-2">
+                <Loader2 className="w-4 h-4 animate-spin text-[#00A896]" />
+                <span>Cargando tarjetas guardadas...</span>
               </div>
-            ))}
+            ) : savedCards.length === 0 ? (
+              <div className="bg-white rounded-2xl p-5 border border-slate-100 text-center space-y-1.5">
+                <CreditCard className="w-7 h-7 text-slate-300 mx-auto" />
+                <p className="text-xs font-medium text-[#6B7280]">
+                  Aún no tienes tarjetas guardadas.
+                </p>
+              </div>
+            ) : (
+              savedCards.map((card) => (
+                <div
+                  key={card.id}
+                  onClick={() => setSelectedCardDetail(card)}
+                  className="bg-white rounded-2xl p-4 border border-slate-100 shadow-[0_2px_8px_rgba(0,0,0,0.03)] flex items-center justify-between active:bg-slate-50 hover:bg-[#F9FBFC] transition-colors cursor-pointer group"
+                >
+                  <div className="flex items-center space-x-3.5">
+                    {/* Card Icon Badge */}
+                    <div className="w-11 h-11 rounded-xl bg-slate-50 border border-slate-100 flex items-center justify-center text-[#03658C] flex-shrink-0">
+                      <CreditCard className="w-5 h-5 stroke-[2]" />
+                    </div>
+                    <div className="space-y-0.5">
+                      <div className="flex items-center space-x-2">
+                        <h3 className="text-[15px] font-bold text-[#1A1A1A] leading-snug">
+                          {card.type}
+                        </h3>
+                        <span className="text-[10px] font-bold text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded">
+                          {card.brand}
+                        </span>
+                      </div>
+                      <p className="text-[13px] text-[#6B7280] font-normal leading-tight">
+                        •••• {card.lastFour}{' '}
+                        <span className="text-[11px] text-slate-400 ml-1.5">
+                          Vence {card.expiry}
+                        </span>
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Chevron Right */}
+                  <div className="w-8 h-8 rounded-full bg-slate-50/80 flex items-center justify-center text-slate-400 group-hover:text-[#00A896] transition-colors">
+                    <ChevronRight className="w-4 h-4 stroke-[2.3]" />
+                  </div>
+                </div>
+              ))
+            )}
           </div>
 
           {/* Botón: + Agregar tarjeta de débito/crédito */}

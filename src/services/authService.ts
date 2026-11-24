@@ -1,10 +1,23 @@
-import { apiClient, setAuthToken, clearAuthToken, getAuthToken } from './apiClient';
+import {
+  apiClient,
+  ApiClientError,
+  setAuthToken,
+  clearAuthToken,
+  getAuthToken,
+  hasValidAuthToken,
+  AUTH_CHANGED_EVENT,
+} from './apiClient';
 
 export type AuthProviderType = 'GOOGLE' | 'APPLE';
 
 export interface SocialLoginPayload {
   provider: AuthProviderType;
   idToken: string;
+  email?: string;
+  firstName?: string;
+  lastName?: string;
+  phone?: string;
+  role?: 'PASSENGER' | 'DRIVER';
 }
 
 export interface LoginPayload {
@@ -58,6 +71,11 @@ export async function socialLogin(payload: SocialLoginPayload): Promise<AuthResp
   const res = await apiClient.post<AuthResponse>('/v1/auth/social-login', {
     provider: payload.provider,
     id_token: payload.idToken,
+    ...(payload.email ? { email: payload.email } : {}),
+    ...(payload.firstName ? { first_name: payload.firstName } : {}),
+    ...(payload.lastName ? { last_name: payload.lastName } : {}),
+    ...(payload.phone ? { phone: payload.phone } : {}),
+    ...(payload.role ? { role: payload.role } : {}),
   });
 
   if (res?.accessToken) {
@@ -99,6 +117,7 @@ export async function loginWithEmail(payload: LoginPayload): Promise<AuthRespons
   return socialLogin({
     provider: 'GOOGLE',
     idToken: payload.password || payload.email,
+    email: payload.email,
   });
 }
 
@@ -109,7 +128,32 @@ export async function registerWithEmail(payload: RegisterPayload): Promise<AuthR
   return socialLogin({
     provider: 'GOOGLE',
     idToken: payload.password || payload.email,
+    email: payload.email,
+    firstName: payload.firstName,
+    lastName: payload.lastName,
+    phone: payload.phone,
+    role: payload.role,
   });
+}
+
+/**
+ * Verifica si el usuario cuenta con un token/sesión activa válida.
+ */
+export function hasActiveSession(): boolean {
+  return hasValidAuthToken();
+}
+
+/**
+ * Exige una sesión activa y retorna el token; en caso contrario lanza un error UNAUTHORIZED (401).
+ */
+export function requireActiveSession(
+  message = 'Debes iniciar sesión antes de continuar.'
+): string {
+  const token = getAuthToken();
+  if (!token || !hasValidAuthToken()) {
+    throw new ApiClientError('UNAUTHORIZED', message, 401);
+  }
+  return token;
 }
 
 /**
@@ -118,11 +162,26 @@ export async function registerWithEmail(payload: RegisterPayload): Promise<AuthR
  */
 export async function logout(): Promise<void> {
   try {
-    await apiClient.post('/v1/auth/logout');
+    if (hasValidAuthToken()) {
+      await apiClient.post('/v1/auth/logout');
+    }
   } catch {
     // Continuar con la limpieza local incluso si la red falla
   } finally {
     clearAuthToken();
+    try {
+      localStorage.removeItem('thumbi_user_profile');
+      localStorage.removeItem('thumbi_trips');
+    } catch {
+      // Ignorar errores de almacenamiento
+    }
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent<{ authenticated: boolean }>(AUTH_CHANGED_EVENT, {
+          detail: { authenticated: false },
+        })
+      );
+    }
   }
 }
 
@@ -133,6 +192,8 @@ export const authService = {
   login: loginWithEmail,
   loginWithEmail,
   registerWithEmail,
+  hasActiveSession,
+  requireActiveSession,
   logout,
 };
 

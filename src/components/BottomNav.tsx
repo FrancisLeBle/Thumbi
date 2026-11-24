@@ -1,5 +1,7 @@
-import React from 'react';
-import { Home, Search, PlusCircle, Car, User, Clock } from 'lucide-react';
+import React, { useContext } from 'react';
+import { Home, Search, PlusCircle, Car, User } from 'lucide-react';
+import { UserContext } from '../context/UserContext';
+import { hasValidAuthToken } from '../services/apiClient';
 
 export type BottomNavTab = 'home' | 'search' | 'publish' | 'trips' | 'profile';
 
@@ -7,13 +9,29 @@ export interface BottomNavProps {
   activeTab: BottomNavTab;
   onTabChange: (tab: BottomNavTab) => void;
   isDriver?: boolean;
+  isAuthenticated?: boolean;
+  onUnauthorizedNavigation?: (tab: BottomNavTab) => void;
 }
 
 export const BottomNav: React.FC<BottomNavProps> = ({
   activeTab,
   onTabChange,
-  isDriver = false,
+  isDriver: _isDriver = false,
+  isAuthenticated: isAuthenticatedProp,
+  onUnauthorizedNavigation,
 }) => {
+  const userCtx = useContext(UserContext);
+  const isSessionActive =
+    isAuthenticatedProp ?? ((userCtx ? userCtx.isAuthenticated : true) && hasValidAuthToken());
+
+  const handleTabClick = (tab: BottomNavTab) => {
+    if (!isSessionActive && onUnauthorizedNavigation) {
+      onUnauthorizedNavigation(tab);
+      return;
+    }
+    onTabChange(tab);
+  };
+
   return (
     <nav
       id="main-bottom-nav"
@@ -28,7 +46,7 @@ export const BottomNav: React.FC<BottomNavProps> = ({
         <button
           id="bottom-nav-home-btn"
           type="button"
-          onClick={() => onTabChange('home')}
+          onClick={() => handleTabClick('home')}
           className={`flex flex-col items-center justify-center py-1 px-2.5 rounded-lg transition-colors cursor-pointer ${
             activeTab === 'home'
               ? 'text-[#00A896] font-semibold'
@@ -43,7 +61,7 @@ export const BottomNav: React.FC<BottomNavProps> = ({
         <button
           id="bottom-nav-search-btn"
           type="button"
-          onClick={() => onTabChange('search')}
+          onClick={() => handleTabClick('search')}
           className={`flex flex-col items-center justify-center py-1 px-2.5 rounded-lg transition-colors cursor-pointer ${
             activeTab === 'search'
               ? 'text-[#00A896] font-semibold'
@@ -58,7 +76,7 @@ export const BottomNav: React.FC<BottomNavProps> = ({
         <button
           id="bottom-nav-publish-btn"
           type="button"
-          onClick={() => onTabChange('publish')}
+          onClick={() => handleTabClick('publish')}
           className="flex flex-col items-center justify-center -mt-4 group cursor-pointer"
         >
           <div
@@ -85,7 +103,7 @@ export const BottomNav: React.FC<BottomNavProps> = ({
         <button
           id="bottom-nav-trips-btn"
           type="button"
-          onClick={() => onTabChange('trips')}
+          onClick={() => handleTabClick('trips')}
           className={`flex flex-col items-center justify-center py-1 px-2.5 rounded-lg transition-colors cursor-pointer ${
             activeTab === 'trips'
               ? 'text-[#00A896] font-semibold'
@@ -100,7 +118,7 @@ export const BottomNav: React.FC<BottomNavProps> = ({
         <button
           id="bottom-nav-profile-btn"
           type="button"
-          onClick={() => onTabChange('profile')}
+          onClick={() => handleTabClick('profile')}
           className={`flex flex-col items-center justify-center py-1 px-2.5 rounded-lg transition-colors cursor-pointer ${
             activeTab === 'profile'
               ? 'text-[#00A896] font-semibold'

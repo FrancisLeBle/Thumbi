@@ -1,4 +1,5 @@
 import { apiClient } from './apiClient';
+import { requireActiveSession } from './authService';
 import type { Booking, PlatformPricingConfig, BookingPricingQuote } from '../types';
 
 export interface CreateBookingPayload {
@@ -34,6 +35,7 @@ export interface MyBookingsResponse {
  * Endpoint: POST /v1/bookings
  */
 export async function createBooking(payload: CreateBookingPayload): Promise<Booking> {
+  requireActiveSession('Debes iniciar sesión para reservar un viaje.');
   const res = await apiClient.post<Booking | BookingResponse>('/v1/bookings', {
     trip_id: payload.tripId,
     seats_requested: payload.seatsRequested,
@@ -53,6 +55,7 @@ export async function confirmPayment(
   bookingId: string,
   paymentRef?: string
 ): Promise<ConfirmPaymentResponse> {
+  requireActiveSession('Debes iniciar sesión para confirmar el pago.');
   return apiClient.post<ConfirmPaymentResponse>(`/v1/bookings/${bookingId}/confirm-payment`, {
     payment_ref: paymentRef || `pay-escrow-${Date.now()}`,
   });
@@ -63,6 +66,7 @@ export async function confirmPayment(
  * Endpoint: GET /v1/bookings/:id/contact-link
  */
 export async function getContactLink(bookingId: string): Promise<ContactLinkResponse> {
+  requireActiveSession('Debes iniciar sesión para contactar al conductor.');
   return apiClient.get<ContactLinkResponse>(`/v1/bookings/${bookingId}/contact-link`);
 }
 
@@ -71,6 +75,7 @@ export async function getContactLink(bookingId: string): Promise<ContactLinkResp
  * Endpoint: GET /v1/bookings/my-bookings
  */
 export async function getMyBookings(): Promise<MyBookingsResponse> {
+  requireActiveSession('Debes iniciar sesión para consultar tus reservas.');
   return apiClient.get<MyBookingsResponse>('/v1/bookings/my-bookings');
 }
 
@@ -79,6 +84,7 @@ export async function getMyBookings(): Promise<MyBookingsResponse> {
  * Endpoint: DELETE /v1/bookings/:id
  */
 export async function cancelBooking(bookingId: string): Promise<void> {
+  requireActiveSession('Debes iniciar sesión para cancelar la reserva.');
   await apiClient.delete(`/v1/bookings/${bookingId}`);
 }
 

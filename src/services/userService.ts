@@ -1,45 +1,24 @@
-import { apiClient } from './apiClient';
+import { apiClient, ApiClientError, hasValidAuthToken } from './apiClient';
 import type { Vehicle, UserVehicle, UserProfile } from '../types';
 
 export type { Vehicle, UserVehicle, UserProfile };
 
-export const DEFAULT_VEHICLES: Vehicle[] = [
-  {
-    id: 'veh-corolla-01',
-    brand: 'Toyota',
-    model: 'Corolla',
-    color: 'Blanco',
-    plate: 'AF 123 CD',
-    isActive: true,
-    status: 'APPROVED',
-  },
-  {
-    id: 'veh-peugeot-02',
-    brand: 'Peugeot',
-    model: '208',
-    color: 'Gris Grafito',
-    plate: 'AE 987 RT',
-    isActive: false,
-    status: 'APPROVED',
-  },
-];
-
-export const DEFAULT_USER_PROFILE: UserProfile = {
-  id: 'usr-juan-lorusso',
-  name: 'Juan Francisco Lorusso',
-  firstName: 'Juan Francisco',
-  lastName: 'Lorusso',
-  fullName: 'Juan Francisco Lorusso',
-  email: 'juanflorusso@gmail.com',
-  phone: '+54 9 11 4567-8901',
-  rating: 4.9,
-  reviewsCount: 38,
-  reviewCount: 38,
-  isVerified: true,
-  isIdentityVerified: true,
-  kycStatus: 'APPROVED',
-  role: 'DRIVER',
-  vehicles: DEFAULT_VEHICLES,
+export const GUEST_USER_PROFILE: UserProfile = {
+  id: undefined,
+  name: '',
+  firstName: '',
+  lastName: '',
+  fullName: '',
+  email: '',
+  phone: '',
+  rating: 0,
+  reviewsCount: 0,
+  reviewCount: 0,
+  isVerified: false,
+  isIdentityVerified: false,
+  kycStatus: 'NOT_STARTED',
+  role: 'PASSENGER',
+  vehicles: [],
 };
 
 export interface RegisterVehiclePayload {
@@ -55,20 +34,24 @@ export interface RegisterVehiclePayload {
   isActive?: boolean;
 }
 
+export interface ApiVehicleItem {
+  id: string;
+  userId?: string;
+  brand: string;
+  model: string;
+  year: number;
+  plateNumber: string;
+  color?: string;
+  seatCapacity: number;
+  isActive?: boolean;
+  status: 'APPROVED' | 'PENDING_VERIFICATION' | 'REJECTED';
+}
+
 export interface VehicleStatusApiResponse {
   hasVehicle: boolean;
   status?: string;
-  vehicle?: {
-    id: string;
-    userId?: string;
-    brand: string;
-    model: string;
-    year: number;
-    plateNumber: string;
-    color?: string;
-    seatCapacity: number;
-    status: 'APPROVED' | 'PENDING_VERIFICATION' | 'REJECTED';
-  };
+  vehicle?: ApiVehicleItem;
+  vehicles?: ApiVehicleItem[];
 }
 
 export interface VehicleRegisterApiResponse {
@@ -107,66 +90,72 @@ export interface AuthMeApiResponse {
 
 /**
  * Obtiene el perfil de usuario consolidado consumiendo GET /v1/auth/me y GET /v1/vehicles/status.
+ * Exige una sesión activa con token válido.
  */
 export async function fetchUserProfile(): Promise<UserProfile> {
-  try {
-    const [meData, vehicleData] = await Promise.allSettled([
-      apiClient.get<AuthMeApiResponse>('/v1/auth/me'),
-      apiClient.get<VehicleStatusApiResponse>('/v1/vehicles/status'),
-    ]);
+  if (!hasValidAuthToken()) {
+    throw new ApiClientError('UNAUTHORIZED', 'No hay una sesión activa.', 401);
+  }
 
-    if (meData.status === 'fulfilled' && meData.value?.user) {
-      const u = meData.value.user;
-      const firstName = u.firstName || 'Usuario';
-      const lastName = u.lastName || '';
-      const fullName = `${firstName} ${lastName}`.trim();
+  const [meData, vehicleData] = await Promise.allSettled([
+    apiClient.get<AuthMeApiResponse>('/v1/auth/me'),
+    apiClient.get<VehicleStatusApiResponse>('/v1/vehicles/status'),
+  ]);
 
-      const vehiclesList: Vehicle[] = [];
-      if (
-        vehicleData.status === 'fulfilled' &&
-        vehicleData.value?.hasVehicle &&
-        vehicleData.value.vehicle
-      ) {
-        const v = vehicleData.value.vehicle;
+  if (meData.status === 'fulfilled' && meData.value?.user) {
+    const u = meData.value.user;
+    const firstName = u.firstName || 'Usuario';
+    const lastName = u.lastName || '';
+    const fullName = `${firstName} ${lastName}`.trim();
+
+    const vehiclesList: Vehicle[] = [];
+    if (vehicleData.status === 'fulfilled' && vehicleData.value?.hasVehicle) {
+      const rawVehicles = Array.isArray(vehicleData.value.vehicles) && vehicleData.value.vehicles.length > 0
+        ? vehicleData.value.vehicles
+        : vehicleData.value.vehicle
+          ? [vehicleData.value.vehicle]
+          : [];
+
+      rawVehicles.forEach((v, idx) => {
         vehiclesList.push({
           id: v.id,
           brand: v.brand,
           model: v.model,
           color: v.color || 'Blanco',
           plate: v.plateNumber,
-          isActive: true,
+          isActive: typeof v.isActive === 'boolean' ? v.isActive : idx === 0,
           status: v.status || 'APPROVED',
         });
-      } else {
-        vehiclesList.push(...DEFAULT_VEHICLES);
-      }
-
-      const rating = typeof u.ratingAvg === 'number' && u.ratingAvg > 0 ? u.ratingAvg : 4.9;
-      const reviewsCount = typeof u.ratingCount === 'number' ? u.ratingCount : 38;
-
-      return {
-        id: u.id,
-        name: fullName || u.email,
-        firstName,
-        lastName,
-        fullName,
-        email: u.email,
-        phone: u.phone || '+54 9 11 4567-8901',
-        rating,
-        reviewsCount,
-        reviewCount: reviewsCount,
-        isVerified: u.kycStatus === 'APPROVED',
-        isIdentityVerified: u.kycStatus === 'APPROVED',
-        kycStatus: u.kycStatus,
-        role: u.role,
-        vehicles: vehiclesList,
-      };
+      });
     }
-  } catch {
-    // Si no hay sesión o API offline, retorna perfil por defecto
+
+    const rating = typeof u.ratingAvg === 'number' && u.ratingAvg > 0 ? u.ratingAvg : 0;
+    const reviewsCount = typeof u.ratingCount === 'number' ? u.ratingCount : 0;
+
+    return {
+      id: u.id,
+      name: fullName || u.email,
+      firstName,
+      lastName,
+      fullName,
+      email: u.email,
+      phone: u.phone || '',
+      rating,
+      reviewsCount,
+      reviewCount: reviewsCount,
+      isVerified: u.kycStatus === 'APPROVED',
+      isIdentityVerified: u.kycStatus === 'APPROVED',
+      kycStatus: u.kycStatus,
+      role: u.role,
+      vehicles: vehiclesList,
+    };
   }
 
-  return DEFAULT_USER_PROFILE;
+  if (meData.status === 'rejected') {
+    throw meData.reason;
+  }
+
+  throw new ApiClientError('UNAUTHORIZED', 'No se pudo verificar la sesión del usuario.', 401);
 }
 
 /**
@@ -223,9 +212,36 @@ export async function addVehicleApi(vehicle: {
 }
 
 /**
+ * Confirma la verificación de identidad KYC del usuario autenticado.
+ * Endpoint: POST /v1/kyc/verify
+ */
+export async function verifyIdentityApi(): Promise<void> {
+  await apiClient.post('/v1/kyc/verify', {});
+}
+
+/**
  * Establece el vehículo activo del usuario.
  */
 export async function setActiveVehicleApi(vehicleId: string): Promise<Vehicle[]> {
+  try {
+    const res = await apiClient.post<{ vehicles?: ApiVehicleItem[] }>(`/v1/vehicles/${vehicleId}/active`, {});
+    if (Array.isArray(res?.vehicles)) {
+      return res.vehicles.map((v) => ({
+        id: v.id,
+        brand: v.brand,
+        model: v.model,
+        color: v.color || 'Blanco',
+        plate: v.plateNumber,
+        isActive: Boolean(v.isActive),
+        status: v.status || 'APPROVED',
+      }));
+    }
+  } catch (err: unknown) {
+    if (err instanceof ApiClientError && (err.code === 'UNAUTHORIZED' || err.status === 401)) {
+      throw err;
+    }
+  }
+
   const profile = await fetchUserProfile();
   return profile.vehicles.map((v) => ({
     ...v,
@@ -242,6 +258,7 @@ export const userService = {
   registerVehicleApi,
   addVehicleApi,
   setActiveVehicleApi,
+  verifyIdentityApi,
 
   async getProfile(): Promise<UserProfile> {
     return fetchUserProfile();
