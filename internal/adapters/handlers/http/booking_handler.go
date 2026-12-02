@@ -28,6 +28,11 @@ type ContactLinkService interface {
 	GetContactLink(ctx context.Context, bookingID, requestingUserID uuid.UUID) (*ports.ContactLinkDTO, error)
 }
 
+// mercadoPagoWebhookService define capacidad opcional para confirmar pagos vía ID de Mercado Pago.
+type mercadoPagoWebhookService interface {
+	ConfirmMercadoPagoWebhook(ctx context.Context, paymentID string) (*ports.BookingDTO, error)
+}
+
 type BookingHandler struct {
 	bookingService     BookingService
 	contactLinkService ContactLinkService
@@ -58,13 +63,19 @@ type ConfirmPaymentRequest struct {
 	PaymentGatewayRef string `json:"payment_gateway_ref" binding:"required"`
 }
 
-// PaymentWebhookRequest payload para la notificación asíncrona de eventos de pago de la pasarela
+// PaymentWebhookRequest payload para la notificación asíncrona de eventos de pago de la pasarela (Thumbi o Mercado Pago v2)
 type PaymentWebhookRequest struct {
 	Event             string       `json:"event"`
-	BookingID         string       `json:"booking_id" binding:"required"`
-	PaymentGatewayRef string       `json:"payment_gateway_ref" binding:"required"`
+	BookingID         string       `json:"booking_id"`
+	PaymentGatewayRef string       `json:"payment_gateway_ref"`
 	Amount            domain.Money `json:"amount,omitempty"`
 	Currency          string       `json:"currency,omitempty"`
+	Type              string       `json:"type,omitempty"`
+	Topic             string       `json:"topic,omitempty"`
+	Action            string       `json:"action,omitempty"`
+	Data              *struct {
+		ID string `json:"id"`
+	} `json:"data,omitempty"`
 }
 
 // CancelBookingRequest payload opcional con el motivo de cancelación
@@ -76,6 +87,7 @@ type CancelBookingRequest struct {
 type PaymentIntentResponse struct {
 	GatewayRef   string          `json:"gateway_ref"`
 	ClientSecret string          `json:"client_secret,omitempty"`
+	CheckoutURL  string          `json:"checkout_url,omitempty"`
 	Amount       domain.Money    `json:"amount"`
 	Currency     domain.Currency `json:"currency"`
 	Status       string          `json:"status"`
@@ -156,6 +168,8 @@ type CancelBookingResponse struct {
 type ContactLinkResponse struct {
 	WhatsAppURL string `json:"whatsapp_url"`
 	DriverPhone string `json:"driver_phone"`
+	DriverName  string `json:"driver_name,omitempty"`
+	PIN         string `json:"pin,omitempty"`
 }
 
 func toBookingResponse(dto *ports.BookingDTO) *BookingResponse {
@@ -168,6 +182,7 @@ func toBookingResponse(dto *ports.BookingDTO) *BookingResponse {
 		paymentIntentResp = &PaymentIntentResponse{
 			GatewayRef:   dto.PaymentIntent.GatewayRef,
 			ClientSecret: dto.PaymentIntent.ClientSecret,
+			CheckoutURL:  dto.PaymentIntent.CheckoutURL,
 			Amount:       dto.PaymentIntent.Amount,
 			Currency:     dto.PaymentIntent.Currency,
 			Status:       dto.PaymentIntent.Status,
@@ -228,6 +243,8 @@ func toContactLinkResponse(dto *ports.ContactLinkDTO) *ContactLinkResponse {
 	return &ContactLinkResponse{
 		WhatsAppURL: dto.WhatsAppURL,
 		DriverPhone: dto.DriverPhone,
+		DriverName:  dto.DriverName,
+		PIN:         dto.PIN,
 	}
 }
 
@@ -336,7 +353,7 @@ func (h *BookingHandler) ConfirmPayment(c *gin.Context) {
 	})
 }
 
-// ProcessPaymentWebhook procesa la confirmación autoritativa de pago vía webhook firmado de la pasarela
+// ProcessPaymentWebhook procesa la confirmación autoritativa de pago vía webhook firmado de la pasarela (Thumbi o Mercado Pago)
 // POST /api/v1/payments/webhook ó POST /v1/payments/webhook
 func (h *BookingHandler) ProcessPaymentWebhook(c *gin.Context) {
 	var req PaymentWebhookRequest
@@ -345,31 +362,98 @@ func (h *BookingHandler) ProcessPaymentWebhook(c *gin.Context) {
 		return
 	}
 
-	bookingID, err := domain.ParseUUID(req.BookingID)
-	if err != nil {
-		RespondBadRequest(c, "id de reserva con formato UUID inválido", "BAD_REQUEST")
+	// Ruta 1: Payload nativo Thumbi con booking_id + payment_gateway_ref
+	if strings.TrimSpace(req.BookingID) != "" {
+		if strings.TrimSpace(req.PaymentGatewayRef) == "" {
+			RespondBadRequest(c, "payment_gateway_ref requerido en webhook", "BAD_REQUEST")
+			return
+		}
+
+		bookingID, err := domain.ParseUUID(req.BookingID)
+		if err != nil {
+			RespondBadRequest(c, "id de reserva con formato UUID inválido", "BAD_REQUEST")
+			return
+		}
+
+		if strings.TrimSpace(req.Currency) != "" {
+			parsedCur, errCur := domain.ParseCurrency(req.Currency)
+			if errCur != nil {
+				respondError(c, errCur)
+				return
+			}
+			if req.Amount.Currency != "" && req.Amount.Currency != parsedCur {
+				respondError(c, domain.ErrCurrencyMismatch)
+				return
+			}
+		}
+
+		dto, err := h.bookingService.ConfirmBookingPayment(c.Request.Context(), ports.ConfirmBookingPaymentInput{
+			BookingID:         bookingID,
+			PaymentGatewayRef: req.PaymentGatewayRef,
+			IsWebhook:         true,
+		})
+		if err != nil {
+			if errors.Is(err, domain.ErrInvalidBookingStatus) {
+				c.JSON(http.StatusOK, PaymentWebhookResponse{
+					Message: "notificación de pago recibida pero la reserva ya fue procesada",
+					Status:  "already_processed",
+				})
+				return
+			}
+			respondError(c, err)
+			return
+		}
+
+		c.JSON(http.StatusOK, PaymentWebhookResponse{
+			Message: "pago confirmado exitosamente vía webhook y fondos custodiados en Escrow",
+			Booking: toBookingResponse(dto),
+		})
 		return
 	}
 
-	if strings.TrimSpace(req.Currency) != "" {
-		parsedCur, errCur := domain.ParseCurrency(req.Currency)
-		if errCur != nil {
-			respondError(c, errCur)
-			return
-		}
-		if req.Amount.Currency != "" && req.Amount.Currency != parsedCur {
-			respondError(c, domain.ErrCurrencyMismatch)
-			return
-		}
+	// Ruta 2: Payload Webhook v2 de Mercado Pago ({ type: "payment", data: { id: "12345" } } o topic=payment)
+	topic := strings.ToLower(strings.TrimSpace(req.Type))
+	if topic == "" {
+		topic = strings.ToLower(strings.TrimSpace(req.Topic))
+	}
+	if topic == "" {
+		topic = strings.ToLower(strings.TrimSpace(c.Query("type")))
+	}
+	if topic == "" {
+		topic = strings.ToLower(strings.TrimSpace(c.Query("topic")))
 	}
 
-	dto, err := h.bookingService.ConfirmBookingPayment(c.Request.Context(), ports.ConfirmBookingPaymentInput{
-		BookingID:         bookingID,
-		PaymentGatewayRef: req.PaymentGatewayRef,
-		IsWebhook:         true,
-	})
+	if topic != "" && topic != "payment" {
+		c.JSON(http.StatusOK, PaymentWebhookResponse{
+			Message: "evento de webhook ignorado",
+			Status:  "ignored",
+		})
+		return
+	}
+
+	paymentID := ""
+	if req.Data != nil {
+		paymentID = strings.TrimSpace(req.Data.ID)
+	}
+	if paymentID == "" {
+		paymentID = strings.TrimSpace(c.Query("data.id"))
+	}
+	if paymentID == "" {
+		paymentID = strings.TrimSpace(c.Query("id"))
+	}
+	if paymentID == "" {
+		RespondBadRequest(c, "payload de webhook de pagos inválido", "BAD_REQUEST")
+		return
+	}
+
+	mpSvc, ok := h.bookingService.(mercadoPagoWebhookService)
+	if !ok {
+		RespondInternalError(c, "servicio de confirmación de pagos Mercado Pago no disponible")
+		return
+	}
+
+	dto, err := mpSvc.ConfirmMercadoPagoWebhook(c.Request.Context(), paymentID)
 	if err != nil {
-		// Idempotencia de webhook: si ya está confirmada o procesada, responder 200 OK informativo
 		if errors.Is(err, domain.ErrInvalidBookingStatus) {
 			c.JSON(http.StatusOK, PaymentWebhookResponse{
 				Message: "notificación de pago recibida pero la reserva ya fue procesada",

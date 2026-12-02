@@ -18,6 +18,7 @@ type TripService interface {
 	CreateTrip(ctx context.Context, input ports.CreateTripInput) (*ports.TripDTO, error)
 	SearchTrips(ctx context.Context, query ports.SearchTripsQuery) ([]ports.TripSearchResult, error)
 	GetTripByID(ctx context.Context, tripID uuid.UUID) (*ports.TripDetailDTO, error)
+	GetDriverTrips(ctx context.Context, driverID uuid.UUID, limit, offset int) ([]*ports.TripDTO, error)
 	CancelTrip(ctx context.Context, tripID, driverID uuid.UUID) error
 	CompleteTrip(ctx context.Context, tripID, driverID uuid.UUID) (*ports.TripDTO, error)
 }
@@ -56,15 +57,14 @@ type CreateTripRequest struct {
 	Stops            []CreateTripStopRequest `json:"stops"`
 }
 
-// TripSearchResultResponse DTO de respuesta HTTP para cada viaje coincidente en la búsqueda
+// TripSearchResultResponse DTO de respuesta HTTP para cada viaje coincidente en la búsqueda (sin PII ni patente previo a confirmación)
 type TripSearchResultResponse struct {
 	ID                   uuid.UUID         `json:"id"`
 	DriverID             uuid.UUID         `json:"driver_id"`
-	DriverFullName       string            `json:"driver_full_name"`
+	DriverFirstName      string            `json:"driver_first_name"`
 	DriverAvatarURL      string            `json:"driver_avatar_url"`
 	VehicleBrand         string            `json:"vehicle_brand"`
 	VehicleModel         string            `json:"vehicle_model"`
-	VehiclePlate         string            `json:"vehicle_plate"`
 	OriginTitle          string            `json:"origin_title"`
 	DestinationTitle     string            `json:"destination_title"`
 	DepartureTime        string            `json:"departure_time"`
@@ -126,12 +126,32 @@ type TripResponse struct {
 	UpdatedAt            string             `json:"updated_at"`
 }
 
+// PublicTripDriverResponse DTO público enmascarado del conductor previo a la confirmación
+type PublicTripDriverResponse struct {
+	ID          uuid.UUID `json:"id"`
+	FirstName   string    `json:"first_name"`
+	AvatarURL   string    `json:"avatar_url,omitempty"`
+	RatingAvg   float64   `json:"rating_avg"`
+	RatingCount int       `json:"rating_count"`
+	IsVerified  bool      `json:"is_verified"`
+}
+
+// PublicTripVehicleResponse DTO público enmascarado del vehículo previo a la confirmación
+type PublicTripVehicleResponse struct {
+	ID           uuid.UUID `json:"id"`
+	Brand        string    `json:"brand"`
+	Model        string    `json:"model"`
+	Year         int       `json:"year"`
+	Color        string    `json:"color"`
+	SeatCapacity int       `json:"seat_capacity"`
+}
+
 // TripDetailResponse DTO de respuesta HTTP con el detalle completo del viaje y matriz de Cap Pricing
 type TripDetailResponse struct {
-	Trip       *TripResponse     `json:"trip"`
-	Driver     *AuthUserResponse `json:"driver"`
-	Vehicle    *VehicleResponse  `json:"vehicle"`
-	CostMatrix domain.CostMatrix `json:"cost_matrix"`
+	Trip       *TripResponse              `json:"trip"`
+	Driver     *PublicTripDriverResponse  `json:"driver"`
+	Vehicle    *PublicTripVehicleResponse `json:"vehicle"`
+	CostMatrix domain.CostMatrix          `json:"cost_matrix"`
 }
 
 // CreateTripResponse DTO de respuesta HTTP al publicar un viaje
@@ -153,17 +173,22 @@ type CompleteTripResponse struct {
 	Trip    *TripResponse     `json:"trip"`
 }
 
+// MyTripsResponse DTO de respuesta HTTP para los viajes propios publicados por el conductor
+type MyTripsResponse struct {
+	Trips []*TripResponse `json:"trips"`
+	Count int             `json:"count"`
+}
+
 func toTripSearchResultResponseList(results []ports.TripSearchResult) []TripSearchResultResponse {
 	out := make([]TripSearchResultResponse, 0, len(results))
 	for _, r := range results {
 		out = append(out, TripSearchResultResponse{
 			ID:                   r.ID,
 			DriverID:             r.DriverID,
-			DriverFullName:       r.DriverFullName,
+			DriverFirstName:      r.DriverFirstName,
 			DriverAvatarURL:      r.DriverAvatarURL,
 			VehicleBrand:         r.VehicleBrand,
 			VehicleModel:         r.VehicleModel,
-			VehiclePlate:         r.VehiclePlate,
 			OriginTitle:          r.OriginTitle,
 			DestinationTitle:     r.DestinationTitle,
 			DepartureTime:        r.DepartureTime,
@@ -230,14 +255,42 @@ func toTripResponse(t *ports.TripDTO) *TripResponse {
 	}
 }
 
+func toPublicTripDriverResponse(d *ports.PublicTripDriverDTO) *PublicTripDriverResponse {
+	if d == nil {
+		return nil
+	}
+	return &PublicTripDriverResponse{
+		ID:          d.ID,
+		FirstName:   d.FirstName,
+		AvatarURL:   d.AvatarURL,
+		RatingAvg:   d.RatingAvg,
+		RatingCount: d.RatingCount,
+		IsVerified:  d.IsVerified,
+	}
+}
+
+func toPublicTripVehicleResponse(v *ports.PublicTripVehicleDTO) *PublicTripVehicleResponse {
+	if v == nil {
+		return nil
+	}
+	return &PublicTripVehicleResponse{
+		ID:           v.ID,
+		Brand:        v.Brand,
+		Model:        v.Model,
+		Year:         v.Year,
+		Color:        v.Color,
+		SeatCapacity: v.SeatCapacity,
+	}
+}
+
 func toTripDetailResponse(detail *ports.TripDetailDTO) *TripDetailResponse {
 	if detail == nil {
 		return nil
 	}
 	return &TripDetailResponse{
 		Trip:       toTripResponse(detail.Trip),
-		Driver:     toAuthUserResponse(detail.Driver),
-		Vehicle:    toVehicleResponse(detail.Vehicle),
+		Driver:     toPublicTripDriverResponse(detail.Driver),
+		Vehicle:    toPublicTripVehicleResponse(detail.Vehicle),
 		CostMatrix: detail.CostMatrix,
 	}
 }
@@ -515,5 +568,49 @@ func (h *TripHandler) CompleteTrip(c *gin.Context) {
 		Message: "Viaje finalizado exitosamente y liquidación procesada",
 		Status:  domain.TripStatusCompleted,
 		Trip:    toTripResponse(trip),
+	})
+}
+
+// MyTrips lista los viajes publicados por el conductor autenticado
+// GET /v1/trips/my-trips ó GET /api/v1/trips/my-trips
+func (h *TripHandler) MyTrips(c *gin.Context) {
+	driverID, exists := middleware.GetUserID(c)
+	if !exists {
+		RespondUnauthorized(c, "usuario no autenticado", "UNAUTHORIZED")
+		return
+	}
+
+	limit := 20
+	if limitQuery := strings.TrimSpace(c.Query("limit")); limitQuery != "" {
+		if parsed, err := strconv.Atoi(limitQuery); err == nil && parsed > 0 {
+			if parsed > 100 {
+				limit = 100
+			} else {
+				limit = parsed
+			}
+		}
+	}
+
+	offset := 0
+	if offsetQuery := strings.TrimSpace(c.Query("offset")); offsetQuery != "" {
+		if parsed, err := strconv.Atoi(offsetQuery); err == nil && parsed >= 0 {
+			offset = parsed
+		}
+	}
+
+	trips, err := h.tripService.GetDriverTrips(c.Request.Context(), driverID, limit, offset)
+	if err != nil {
+		respondError(c, err)
+		return
+	}
+
+	mapped := make([]*TripResponse, 0, len(trips))
+	for _, t := range trips {
+		mapped = append(mapped, toTripResponse(t))
+	}
+
+	c.JSON(http.StatusOK, MyTripsResponse{
+		Trips: mapped,
+		Count: len(mapped),
 	})
 }

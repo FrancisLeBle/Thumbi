@@ -1,26 +1,30 @@
-import React, { useContext, useState } from 'react';
+import React, { useCallback, useContext, useEffect, useState } from 'react';
 import {
   Bell,
   Calendar,
   Users,
-  Search,
-  Car,
-  User,
-  PlusCircle,
   ChevronDown,
   Loader2,
 } from 'lucide-react';
 import { tripService } from '../services/tripService';
+import { userService } from '../services/userService';
 import { ApiClientError, hasValidAuthToken } from '../services/apiClient';
 import { UserContext } from '../context/UserContext';
 import { getErrorMessage } from '../utils/errorHelpers';
+import {
+  formatRelativeTripDate,
+  getTodayLocalDate,
+  getTomorrowLocalDate,
+} from '../utils/dateHelpers';
 import { Toast } from '../components/Toast';
 import { LocationAutocomplete } from '../components/LocationAutocomplete';
+import { NotificationsModal } from '../components/NotificationsModal';
 import {
   LocationOption,
   findCatalogLocation,
   isSameLocation,
 } from '../services/locationService';
+import type { NotificationItem } from '../types';
 
 export interface SearchQueryParams {
   origin: string;
@@ -49,9 +53,6 @@ export interface HomeScreenProps {
 export const HomeScreen: React.FC<HomeScreenProps> = ({
   userName = 'Sofía',
   onSearch,
-  onNavigateToPublish,
-  onNavigateToTrips,
-  onNavigateToProfile,
   onLoginClick,
   onRequireAuth,
 }) => {
@@ -64,12 +65,16 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   );
   const [originError, setOriginError] = useState<string | null>(null);
   const [destinationError, setDestinationError] = useState<string | null>(null);
-  const [date, setDate] = useState<string>('2026-09-17');
+  const [date, setDate] = useState<string>(() => getTodayLocalDate());
   const [seats, setSeats] = useState<number>(1);
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [showDatePicker, setShowDatePicker] = useState<boolean>(false);
   const [showSeatsPicker, setShowSeatsPicker] = useState<boolean>(false);
-  const [activeTab, setActiveTab] = useState<'search' | 'trips' | 'publish' | 'profile'>('search');
+  const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+  const [unreadNotificationsCount, setUnreadNotificationsCount] = useState<number>(0);
+  const [isNotificationsModalOpen, setIsNotificationsModalOpen] = useState<boolean>(false);
+  const [isLoadingNotifications, setIsLoadingNotifications] = useState<boolean>(false);
+  const [notificationsError, setNotificationsError] = useState<string | null>(null);
   const [toast, setToast] = useState<{
     message: string;
     type: 'error' | 'success';
@@ -81,6 +86,61 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
     destinationError ||
     (hasSameLocationError ? 'El origen y el destino no pueden ser la misma ubicación.' : null);
   const canSubmitSearch = Boolean(originLocation && destinationLocation && !hasSameLocationError);
+
+  const fetchNotifications = useCallback(async () => {
+    if (!hasActiveAuth) {
+      setNotifications([]);
+      setUnreadNotificationsCount(0);
+      return;
+    }
+    setIsLoadingNotifications(true);
+    setNotificationsError(null);
+    try {
+      const res = await userService.listNotifications(25, 0);
+      setNotifications(res.items);
+      setUnreadNotificationsCount(res.unreadCount);
+    } catch (err: unknown) {
+      const msg =
+        err instanceof ApiClientError
+          ? getErrorMessage(err.code, err.message)
+          : 'No pudimos cargar tus notificaciones.';
+      setNotificationsError(msg);
+    } finally {
+      setIsLoadingNotifications(false);
+    }
+  }, [hasActiveAuth]);
+
+  useEffect(() => {
+    void fetchNotifications();
+  }, [fetchNotifications]);
+
+  const handleMarkNotificationRead = async (notificationId: string) => {
+    const prevItems = notifications;
+    const prevUnread = unreadNotificationsCount;
+    const target = notifications.find((n) => n.id === notificationId);
+    if (!target || target.isRead) return;
+
+    setNotifications((items) =>
+      items.map((item) =>
+        item.id === notificationId
+          ? { ...item, isRead: true, readAt: new Date().toISOString() }
+          : item
+      )
+    );
+    setUnreadNotificationsCount((count) => Math.max(0, count - 1));
+
+    try {
+      await userService.markNotificationRead(notificationId);
+    } catch (err: unknown) {
+      setNotifications(prevItems);
+      setUnreadNotificationsCount(prevUnread);
+      const msg =
+        err instanceof ApiClientError
+          ? getErrorMessage(err.code, err.message)
+          : 'No se pudo marcar la notificación como leída.';
+      setToast({ message: msg, type: 'error' });
+    }
+  };
 
   const redirectToLogin = (message: string) => {
     setToast({ message, type: 'error' });
@@ -200,7 +260,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   };
 
   return (
-    <div className="min-h-screen w-full flex flex-col bg-[#F8FAFC] text-gray-900 font-sans">
+    <div className="min-h-screen w-full flex flex-col bg-[#F7F9FA] text-[#1A1A1A] font-sans">
       {/* Toast de Notificaciones */}
       {toast && (
         <Toast
@@ -240,18 +300,36 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
             <button
               aria-label="Notificaciones"
               type="button"
-              onClick={() =>
-                setToast({
-                  message: 'No tienes notificaciones pendientes por el momento.',
-                  type: 'success',
-                })
-              }
-              className="w-11 h-11 rounded-full bg-white flex items-center justify-center text-gray-700 shadow-sm border border-gray-100 hover:bg-gray-50 active:scale-95 transition-all cursor-pointer"
+              onClick={() => {
+                if (!hasActiveAuth) {
+                  redirectToLogin('Debes iniciar sesión para ver tus notificaciones.');
+                  return;
+                }
+                setIsNotificationsModalOpen(true);
+                void fetchNotifications();
+              }}
+              className="relative w-11 h-11 rounded-full bg-white flex items-center justify-center text-gray-700 shadow-sm border border-gray-100 hover:bg-gray-50 active:scale-95 transition-all cursor-pointer"
             >
               <Bell className="w-5 h-5 text-gray-700" />
+              {unreadNotificationsCount > 0 && (
+                <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-[#00A896] text-white text-[10px] font-bold flex items-center justify-center shadow-xs">
+                  {unreadNotificationsCount > 9 ? '9+' : unreadNotificationsCount}
+                </span>
+              )}
             </button>
           </section>
           {/* END: HeaderGreeting */}
+
+          <NotificationsModal
+            isOpen={isNotificationsModalOpen}
+            onClose={() => setIsNotificationsModalOpen(false)}
+            notifications={notifications}
+            unreadCount={unreadNotificationsCount}
+            isLoading={isLoadingNotifications}
+            errorMessage={notificationsError}
+            onMarkAsRead={handleMarkNotificationRead}
+            onRefresh={() => void fetchNotifications()}
+          />
 
           {/* BEGIN: SearchFormCard */}
           <section
@@ -304,7 +382,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                     <div className="flex items-center min-w-0">
                       <Calendar className="w-4 h-4 text-gray-500 mr-2 shrink-0" />
                       <span className="text-xs font-medium text-gray-800 truncate">
-                        {date === '2026-09-17' ? 'Hoy, 18:30 hs' : date}
+                        {formatRelativeTripDate(date)}
                       </span>
                     </div>
                     <ChevronDown className="w-3.5 h-3.5 text-gray-400 shrink-0" />
@@ -327,7 +405,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                         <button
                           type="button"
                           onClick={() => {
-                            setDate('2026-09-17');
+                            setDate(getTodayLocalDate());
                             setShowDatePicker(false);
                           }}
                           className="text-[10px] bg-[#E6F6F4] text-[#00A896] px-2 py-1 rounded font-medium hover:bg-[#00A896] hover:text-white transition"
@@ -337,7 +415,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                         <button
                           type="button"
                           onClick={() => {
-                            setDate('2026-09-18');
+                            setDate(getTomorrowLocalDate());
                             setShowDatePicker(false);
                           }}
                           className="text-[10px] bg-gray-100 text-gray-700 px-2 py-1 rounded font-medium hover:bg-gray-200 transition"
@@ -438,14 +516,40 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
               className="flex space-x-2.5 overflow-x-auto pb-1 -mx-5 px-5"
               style={{ scrollbarWidth: 'none', msOverflowStyle: 'none' }}
             >
-              {/* Chip 1: Casa -> Trabajo */}
+              {/* Chip 1: Buenos Aires -> Mar del Plata */}
+              <button
+                type="button"
+                onClick={() =>
+                  handleFrequentRouteClick(
+                    'caba-retiro-terminal',
+                    'pba-mar-del-plata',
+                    'Buenos Aires → Mar del Plata'
+                  )
+                }
+                className="shrink-0 bg-white border border-gray-200/80 hover:border-[#00A896] px-3.5 py-2.5 rounded-xl flex items-center space-x-2 shadow-xs active:scale-95 transition-all cursor-pointer group"
+              >
+                <svg
+                  className="w-4 h-4 text-[#00A896] -rotate-45 group-hover:scale-110 transition-transform"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  viewBox="0 0 24 24"
+                >
+                  <path d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8" strokeLinecap="round" strokeLinejoin="round" />
+                </svg>
+                <span className="text-xs font-medium text-gray-800 whitespace-nowrap">
+                  Buenos Aires → Mar del Plata
+                </span>
+              </button>
+
+              {/* Chip 2: Buenos Aires -> Rosario */}
               <button
                 type="button"
                 onClick={() =>
                   handleFrequentRouteClick(
                     'caba-palermo-plaza-italia',
-                    'gba-pilar-parque-industrial',
-                    'Casa → Trabajo'
+                    'sf-rosario-terminal',
+                    'Buenos Aires → Rosario'
                   )
                 }
                 className="shrink-0 bg-white border border-gray-200/80 hover:border-[#00A896] px-3.5 py-2.5 rounded-xl flex items-center space-x-2 shadow-xs active:scale-95 transition-all cursor-pointer group"
@@ -460,18 +564,18 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                   <path d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8" strokeLinecap="round" strokeLinejoin="round" />
                 </svg>
                 <span className="text-xs font-medium text-gray-800 whitespace-nowrap">
-                  Casa → Trabajo
+                  Buenos Aires → Rosario
                 </span>
               </button>
 
-              {/* Chip 2: Trabajo -> Univ. */}
+              {/* Chip 3: Buenos Aires -> Gualeguaychú */}
               <button
                 type="button"
                 onClick={() =>
                   handleFrequentRouteClick(
-                    'caba-microcentro-catalinas',
-                    'caba-ciudad-universitaria',
-                    'Trabajo → Univ.'
+                    'caba-retiro-terminal',
+                    'er-gualeguaychu',
+                    'Buenos Aires → Gualeguaychú'
                   )
                 }
                 className="shrink-0 bg-white border border-gray-200/80 hover:border-[#00A896] px-3.5 py-2.5 rounded-xl flex items-center space-x-2 shadow-xs active:scale-95 transition-all cursor-pointer group"
@@ -486,18 +590,18 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                   <path d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8" strokeLinecap="round" strokeLinejoin="round" />
                 </svg>
                 <span className="text-xs font-medium text-gray-800 whitespace-nowrap">
-                  Trabajo → Univ.
+                  Buenos Aires → Gualeguaychú
                 </span>
               </button>
 
-              {/* Chip 3: Casa -> Gym */}
+              {/* Chip 4: Córdoba -> Rosario */}
               <button
                 type="button"
                 onClick={() =>
                   handleFrequentRouteClick(
-                    'caba-palermo-plaza-italia',
-                    'caba-belgrano-cabildo',
-                    'Casa → Gym'
+                    'cba-capital-terminal',
+                    'sf-rosario-terminal',
+                    'Córdoba → Rosario'
                   )
                 }
                 className="shrink-0 bg-white border border-gray-200/80 hover:border-[#00A896] px-3.5 py-2.5 rounded-xl flex items-center space-x-2 shadow-xs active:scale-95 transition-all cursor-pointer group"
@@ -512,137 +616,13 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                   <path d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8" strokeLinecap="round" strokeLinejoin="round" />
                 </svg>
                 <span className="text-xs font-medium text-gray-800 whitespace-nowrap">
-                  Casa → Gym
+                  Córdoba → Rosario
                 </span>
               </button>
             </div>
           </section>
           {/* END: FrequentRoutesSection */}
         </main>
-
-        {/* BEGIN: BottomNavigationBar */}
-        <nav
-          className="absolute bottom-0 left-0 right-0 bg-white border-t border-gray-200/70 pt-2 pb-5 px-4 z-40"
-          data-purpose="bottom-nav"
-        >
-          <div className="grid grid-cols-4 items-center text-center">
-            {/* Tab 1: Buscar (Active) */}
-            <button
-              type="button"
-              onClick={() => {
-                if (!hasActiveAuth) {
-                  redirectToLogin('Debes iniciar sesión antes de buscar viajes.');
-                  return;
-                }
-                setActiveTab('search');
-              }}
-              className="flex flex-col items-center group cursor-pointer focus:outline-none"
-            >
-              <div className="relative py-1">
-                <Search
-                  className={`w-5 h-5 transition-colors ${
-                    activeTab === 'search' ? 'text-[#00A896] stroke-[2.4]' : 'text-gray-400 group-hover:text-gray-600'
-                  }`}
-                />
-              </div>
-              <span
-                className={`text-[11px] font-bold tracking-tight ${
-                  activeTab === 'search' ? 'text-[#00A896]' : 'text-gray-500 font-medium'
-                }`}
-              >
-                Buscar
-              </span>
-            </button>
-
-            {/* Tab 2: Mis Viajes */}
-            <button
-              type="button"
-              onClick={() => {
-                if (!hasActiveAuth) {
-                  redirectToLogin('Debes iniciar sesión para ver tus viajes.');
-                  return;
-                }
-                setActiveTab('trips');
-                if (onNavigateToTrips) onNavigateToTrips();
-              }}
-              className="flex flex-col items-center group cursor-pointer focus:outline-none"
-            >
-              <div className="relative py-1">
-                <Car
-                  className={`w-5 h-5 transition-colors ${
-                    activeTab === 'trips' ? 'text-[#00A896] stroke-[2.4]' : 'text-gray-400 group-hover:text-gray-600'
-                  }`}
-                />
-              </div>
-              <span
-                className={`text-[11px] font-medium transition-colors ${
-                  activeTab === 'trips' ? 'text-[#00A896] font-bold' : 'text-gray-500 group-hover:text-gray-700'
-                }`}
-              >
-                Mis Viajes
-              </span>
-            </button>
-
-            {/* Tab 3: Publicar */}
-            <button
-              type="button"
-              onClick={() => {
-                if (!hasActiveAuth) {
-                  redirectToLogin('Debes iniciar sesión antes de publicar un viaje.');
-                  return;
-                }
-                setActiveTab('publish');
-                if (onNavigateToPublish) onNavigateToPublish();
-              }}
-              className="flex flex-col items-center group cursor-pointer focus:outline-none"
-            >
-              <div className="relative py-1">
-                <PlusCircle
-                  className={`w-5 h-5 transition-colors ${
-                    activeTab === 'publish' ? 'text-[#00A896] stroke-[2.4]' : 'text-gray-400 group-hover:text-gray-600'
-                  }`}
-                />
-              </div>
-              <span
-                className={`text-[11px] font-medium transition-colors ${
-                  activeTab === 'publish' ? 'text-[#00A896] font-bold' : 'text-gray-500 group-hover:text-gray-700'
-                }`}
-              >
-                Publicar
-              </span>
-            </button>
-
-            {/* Tab 4: Perfil */}
-            <button
-              type="button"
-              onClick={() => {
-                if (!hasActiveAuth) {
-                  redirectToLogin('Debes iniciar sesión para acceder a tu perfil.');
-                  return;
-                }
-                setActiveTab('profile');
-                if (onNavigateToProfile) onNavigateToProfile();
-              }}
-              className="flex flex-col items-center group cursor-pointer focus:outline-none"
-            >
-              <div className="relative py-1">
-                <User
-                  className={`w-5 h-5 transition-colors ${
-                    activeTab === 'profile' ? 'text-[#00A896] stroke-[2.4]' : 'text-gray-400 group-hover:text-gray-600'
-                  }`}
-                />
-              </div>
-              <span
-                className={`text-[11px] font-medium transition-colors ${
-                  activeTab === 'profile' ? 'text-[#00A896] font-bold' : 'text-gray-500 group-hover:text-gray-700'
-                }`}
-              >
-                Perfil
-              </span>
-            </button>
-          </div>
-        </nav>
-        {/* END: BottomNavigationBar */}
       </div>
     </div>
   );

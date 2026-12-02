@@ -48,6 +48,14 @@ func (m *MockTripServiceForHandlers) GetTripByID(ctx context.Context, tripID uui
 	return args.Get(0).(*ports.TripDetailDTO), args.Error(1)
 }
 
+func (m *MockTripServiceForHandlers) GetDriverTrips(ctx context.Context, driverID uuid.UUID, limit, offset int) ([]*ports.TripDTO, error) {
+	args := m.Called(ctx, driverID, limit, offset)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).([]*ports.TripDTO), args.Error(1)
+}
+
 func (m *MockTripServiceForHandlers) CancelTrip(ctx context.Context, tripID, driverID uuid.UUID) error {
 	args := m.Called(ctx, tripID, driverID)
 	return args.Error(0)
@@ -113,6 +121,14 @@ func (m *MockDisputeServiceForHandlers) GetDisputeByID(ctx context.Context, disp
 
 func (m *MockDisputeServiceForHandlers) ListDisputes(ctx context.Context, limit, offset int) ([]*ports.DisputeDTO, error) {
 	args := m.Called(ctx, limit, offset)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).([]*ports.DisputeDTO), args.Error(1)
+}
+
+func (m *MockDisputeServiceForHandlers) ListUserDisputes(ctx context.Context, userID uuid.UUID, limit, offset int) ([]*ports.DisputeDTO, error) {
+	args := m.Called(ctx, userID, limit, offset)
 	if args.Get(0) == nil {
 		return nil, args.Error(1)
 	}
@@ -756,15 +772,25 @@ func TestDisputeHandler_ListDisputes(t *testing.T) {
 		mockDisp.AssertExpectations(t)
 	})
 
-	t.Run("retorna 403 Forbidden para usuarios no administradores", func(t *testing.T) {
+	t.Run("lista únicamente las disputas propias para usuarios no administradores (200 OK)", func(t *testing.T) {
 		mockDisp := new(MockDisputeServiceForHandlers)
 		router := setupModule4Router(nil, nil, mockDisp, passengerID, domain.RolePassenger)
+
+		expected := []*ports.DisputeDTO{
+			{ID: dispID1, ReporterID: passengerID, Status: domain.DisputeStatusOpened},
+		}
+		mockDisp.On("ListUserDisputes", mock.Anything, passengerID, 20, 0).Return(expected, nil)
 
 		w := httptest.NewRecorder()
 		req, _ := http.NewRequest(http.MethodGet, "/v1/disputes", nil)
 		router.ServeHTTP(w, req)
 
-		assert.Equal(t, http.StatusForbidden, w.Code)
+		assert.Equal(t, http.StatusOK, w.Code)
+		var res []*adapterHttp.DisputeResponse
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &res))
+		assert.Len(t, res, 1)
+		assert.Equal(t, dispID1, res[0].ID)
 		mockDisp.AssertNotCalled(t, "ListDisputes", mock.Anything, mock.Anything, mock.Anything)
+		mockDisp.AssertExpectations(t)
 	})
 }

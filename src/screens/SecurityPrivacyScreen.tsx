@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ChevronLeft,
   Key,
@@ -12,7 +12,15 @@ import {
   AlertTriangle,
   Lock,
   Check,
+  Loader2,
+  Mail,
 } from 'lucide-react';
+import { useUser } from '../context/UserContext';
+import { authService } from '../services/authService';
+import { userService } from '../services/userService';
+import { ApiClientError } from '../services/apiClient';
+import { getErrorMessage } from '../utils/errorHelpers';
+import type { PhoneVisibility } from '../types';
 
 export interface SecurityPrivacyScreenProps {
   onBack: () => void;
@@ -24,16 +32,46 @@ export type PhoneVisibilityOption =
   | 'Visible para miembros verificados'
   | 'Oculto siempre (chat interno)';
 
+const PHONE_VISIBILITY_LABEL_BY_CODE: Record<PhoneVisibility, PhoneVisibilityOption> = {
+  BOOKING_ONLY: 'Solo reservas confirmadas',
+  PUBLIC: 'Visible para miembros verificados',
+  HIDDEN: 'Oculto siempre (chat interno)',
+};
+
+const PHONE_VISIBILITY_OPTIONS: ReadonlyArray<{
+  code: PhoneVisibility;
+  value: PhoneVisibilityOption;
+  desc: string;
+}> = [
+  {
+    code: 'BOOKING_ONLY',
+    value: 'Solo reservas confirmadas',
+    desc: 'Recomendado. Solo los pasajeros o conductores con reserva pagada verán tu número.',
+  },
+  {
+    code: 'PUBLIC',
+    value: 'Visible para miembros verificados',
+    desc: 'Cualquier usuario con DNI validado podrá ver tu teléfono de contacto.',
+  },
+  {
+    code: 'HIDDEN',
+    value: 'Oculto siempre (chat interno)',
+    desc: 'Tu número nunca se comparte. Toda coordinación se realizará por chat.',
+  },
+];
+
 export const SecurityPrivacyScreen: React.FC<SecurityPrivacyScreenProps> = ({
   onBack,
   onLogout,
 }) => {
-  // Estado local para autenticación biométrica (Face ID / Huella)
-  const [isBiometricEnabled, setIsBiometricEnabled] = useState<boolean>(true);
+  const { user } = useUser();
 
-  // Estado local para la visibilidad del número telefónico
-  const [phoneVisibility, setPhoneVisibility] =
-    useState<PhoneVisibilityOption>('Solo reservas confirmadas');
+  const [isBiometricEnabled, setIsBiometricEnabled] = useState<boolean>(true);
+  const [phoneVisibilityCode, setPhoneVisibilityCode] =
+    useState<PhoneVisibility>('BOOKING_ONLY');
+  const phoneVisibility = PHONE_VISIBILITY_LABEL_BY_CODE[phoneVisibilityCode];
+  const [isLoadingPrivacy, setIsLoadingPrivacy] = useState<boolean>(true);
+  const [isSavingPrivacy, setIsSavingPrivacy] = useState<boolean>(false);
 
   // Modales de interacción
   const [isPasswordModalOpen, setIsPasswordModalOpen] = useState<boolean>(false);
@@ -46,6 +84,8 @@ export const SecurityPrivacyScreen: React.FC<SecurityPrivacyScreenProps> = ({
   const [newPassword, setNewPassword] = useState<string>('');
   const [confirmPassword, setConfirmPassword] = useState<string>('');
   const [passwordError, setPasswordError] = useState<string | null>(null);
+  const [isUpdatingPassword, setIsUpdatingPassword] = useState<boolean>(false);
+  const [isResendingVerification, setIsResendingVerification] = useState<boolean>(false);
 
   // Feedback toast flotante
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -57,20 +97,101 @@ export const SecurityPrivacyScreen: React.FC<SecurityPrivacyScreenProps> = ({
     }, 3200);
   };
 
-  const handleToggleBiometric = () => {
-    const nextState = !isBiometricEnabled;
+  useEffect(() => {
+    let active = true;
+    setIsLoadingPrivacy(true);
+    userService
+      .getPrivacySettings()
+      .then((settings) => {
+        if (!active) return;
+        if (
+          settings.phoneVisibility === 'BOOKING_ONLY' ||
+          settings.phoneVisibility === 'PUBLIC' ||
+          settings.phoneVisibility === 'HIDDEN'
+        ) {
+          setPhoneVisibilityCode(settings.phoneVisibility);
+        }
+        setIsBiometricEnabled(Boolean(settings.biometricEnabled));
+      })
+      .catch((err: unknown) => {
+        if (!active) return;
+        const msg =
+          err instanceof ApiClientError
+            ? getErrorMessage(err.code, err.message)
+            : 'No pudimos cargar tu configuración de privacidad.';
+        showToast(msg);
+      })
+      .finally(() => {
+        if (active) setIsLoadingPrivacy(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleToggleBiometric = async () => {
+    if (isLoadingPrivacy || isSavingPrivacy) return;
+    const prevState = isBiometricEnabled;
+    const nextState = !prevState;
     setIsBiometricEnabled(nextState);
-    showToast(
-      nextState
-        ? 'Autenticación biométrica (Face ID / Huella) activada'
-        : 'Autenticación biométrica desactivada'
-    );
+    setIsSavingPrivacy(true);
+    try {
+      const updated = await userService.updatePrivacySettings({
+        phoneVisibility: phoneVisibilityCode,
+        biometricEnabled: nextState,
+      });
+      setIsBiometricEnabled(Boolean(updated.biometricEnabled));
+      showToast(
+        updated.biometricEnabled
+          ? 'Autenticación biométrica (Face ID / Huella) activada'
+          : 'Autenticación biométrica desactivada'
+      );
+    } catch (err: unknown) {
+      setIsBiometricEnabled(prevState);
+      const msg =
+        err instanceof ApiClientError
+          ? getErrorMessage(err.code, err.message)
+          : 'No pudimos guardar el cambio biométrico.';
+      showToast(msg);
+    } finally {
+      setIsSavingPrivacy(false);
+    }
   };
 
-  const handlePasswordSubmit = (e: React.FormEvent) => {
+  const handleSelectPhoneVisibility = async (opt: {
+    code: PhoneVisibility;
+    value: PhoneVisibilityOption;
+  }) => {
+    if (isSavingPrivacy) return;
+    const prevCode = phoneVisibilityCode;
+    setPhoneVisibilityCode(opt.code);
+    setIsPhoneModalOpen(false);
+    setIsSavingPrivacy(true);
+    try {
+      const updated = await userService.updatePrivacySettings({
+        phoneVisibility: opt.code,
+        biometricEnabled: isBiometricEnabled,
+      });
+      setPhoneVisibilityCode(updated.phoneVisibility || opt.code);
+      showToast(`Visibilidad actualizada: "${opt.value}"`);
+    } catch (err: unknown) {
+      setPhoneVisibilityCode(prevCode);
+      const msg =
+        err instanceof ApiClientError
+          ? getErrorMessage(err.code, err.message)
+          : 'No pudimos actualizar la visibilidad de tu teléfono.';
+      showToast(msg);
+    } finally {
+      setIsSavingPrivacy(false);
+    }
+  };
+
+  const handlePasswordSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (newPassword.length < 6) {
-      setPasswordError('La nueva contraseña debe tener al menos 6 caracteres');
+    if (isUpdatingPassword) return;
+
+    if (newPassword.length < 8) {
+      setPasswordError('La nueva contraseña debe tener al menos 8 caracteres');
       return;
     }
     if (newPassword !== confirmPassword) {
@@ -79,11 +200,40 @@ export const SecurityPrivacyScreen: React.FC<SecurityPrivacyScreenProps> = ({
     }
 
     setPasswordError(null);
-    setIsPasswordModalOpen(false);
-    setCurrentPassword('');
-    setNewPassword('');
-    setConfirmPassword('');
-    showToast('Contraseña actualizada con éxito');
+    setIsUpdatingPassword(true);
+    try {
+      await authService.changePassword(currentPassword, newPassword);
+      setIsPasswordModalOpen(false);
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmPassword('');
+      showToast('Contraseña actualizada con éxito');
+    } catch (err: unknown) {
+      const msg =
+        err instanceof ApiClientError
+          ? getErrorMessage(err.code, err.message)
+          : 'No se pudo actualizar la contraseña';
+      setPasswordError(msg);
+    } finally {
+      setIsUpdatingPassword(false);
+    }
+  };
+
+  const handleResendEmailVerification = async () => {
+    if (isResendingVerification) return;
+    setIsResendingVerification(true);
+    try {
+      const res = await authService.resendVerificationEmail();
+      showToast(res.message || 'Enlace de verificación enviado a tu correo');
+    } catch (err: unknown) {
+      const msg =
+        err instanceof ApiClientError
+          ? getErrorMessage(err.code, err.message)
+          : 'No se pudo reenviar el correo de verificación';
+      showToast(msg);
+    } finally {
+      setIsResendingVerification(false);
+    }
   };
 
   const handleConfirmDeleteAccount = () => {
@@ -146,6 +296,45 @@ export const SecurityPrivacyScreen: React.FC<SecurityPrivacyScreenProps> = ({
           </h2>
 
           <div className="bg-white rounded-2xl shadow-[0_2px_8px_rgba(0,0,0,0.03)] border border-gray-100 overflow-hidden divide-y divide-gray-100">
+            {/* Row 0: Estado de verificación de correo electrónico */}
+            <div
+              id="row-email-verification"
+              className="flex items-center justify-between px-4 py-3.5 gap-3"
+            >
+              <div className="flex items-center space-x-3.5 min-w-0">
+                <div className="w-8 h-8 rounded-xl bg-[#E6F7F5] flex items-center justify-center text-[#00A896] flex-shrink-0">
+                  <Mail className="w-4 h-4 stroke-[2]" />
+                </div>
+                <div className="min-w-0">
+                  <span className="text-[15px] font-medium text-[#1A1A1A] block">
+                    Correo electrónico
+                  </span>
+                  <span className="text-[12px] text-[#6B7280] truncate block">
+                    {user?.email || 'Sin correo'}
+                  </span>
+                </div>
+              </div>
+
+              {user?.emailVerified ? (
+                <span className="text-[11px] font-semibold text-[#00A896] bg-[#E6F7F5] px-2.5 py-1 rounded-lg flex-shrink-0">
+                  Verificado
+                </span>
+              ) : (
+                <button
+                  id="resend-email-verification-btn"
+                  type="button"
+                  disabled={isResendingVerification}
+                  onClick={() => void handleResendEmailVerification()}
+                  className="text-[11px] font-semibold text-[#028090] bg-[#E6F7F5] hover:bg-[#d3f2ee] px-2.5 py-1.5 rounded-lg flex items-center gap-1 flex-shrink-0 cursor-pointer disabled:opacity-50"
+                >
+                  {isResendingVerification ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : null}
+                  <span>Reenviar enlace</span>
+                </button>
+              )}
+            </div>
+
             {/* Row 1: Cambiar contraseña */}
             <div
               id="row-change-password"
@@ -187,9 +376,10 @@ export const SecurityPrivacyScreen: React.FC<SecurityPrivacyScreenProps> = ({
                 id="toggle-biometric-switch"
                 type="button"
                 role="switch"
+                disabled={isLoadingPrivacy || isSavingPrivacy}
                 aria-checked={isBiometricEnabled}
-                onClick={handleToggleBiometric}
-                className={`relative inline-flex h-7 w-12 items-center rounded-full transition-colors duration-200 cursor-pointer focus:outline-none ${
+                onClick={() => void handleToggleBiometric()}
+                className={`relative inline-flex h-7 w-12 items-center rounded-full transition-colors duration-200 cursor-pointer focus:outline-none disabled:opacity-60 ${
                   isBiometricEnabled ? 'bg-[#00A896]' : 'bg-gray-300'
                 }`}
               >
@@ -322,11 +512,13 @@ export const SecurityPrivacyScreen: React.FC<SecurityPrivacyScreenProps> = ({
               )}
 
               <div>
-                <label className="block text-xs font-semibold text-gray-700 mb-1">
+                <label className="block text-xs font-semibold text-gray-700 mb-1" htmlFor="current-password">
                   Contraseña actual
                 </label>
                 <input
+                  id="current-password"
                   type="password"
+                  autoComplete="current-password"
                   required
                   value={currentPassword}
                   onChange={(e) => setCurrentPassword(e.target.value)}
@@ -336,26 +528,32 @@ export const SecurityPrivacyScreen: React.FC<SecurityPrivacyScreenProps> = ({
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-gray-700 mb-1">
+                <label className="block text-xs font-semibold text-gray-700 mb-1" htmlFor="new-password">
                   Nueva contraseña
                 </label>
                 <input
+                  id="new-password"
                   type="password"
+                  autoComplete="new-password"
                   required
+                  minLength={8}
                   value={newPassword}
                   onChange={(e) => setNewPassword(e.target.value)}
-                  placeholder="Mínimo 6 caracteres"
+                  placeholder="Mínimo 8 caracteres"
                   className="w-full px-3 py-2 text-sm border border-gray-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-[#00A896]/30 focus:border-[#00A896]"
                 />
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-gray-700 mb-1">
+                <label className="block text-xs font-semibold text-gray-700 mb-1" htmlFor="confirm-new-password">
                   Confirmar nueva contraseña
                 </label>
                 <input
+                  id="confirm-new-password"
                   type="password"
+                  autoComplete="new-password"
                   required
+                  minLength={8}
                   value={confirmPassword}
                   onChange={(e) => setConfirmPassword(e.target.value)}
                   placeholder="Repetir contraseña"
@@ -376,9 +574,17 @@ export const SecurityPrivacyScreen: React.FC<SecurityPrivacyScreenProps> = ({
                 </button>
                 <button
                   type="submit"
-                  className="w-1/2 py-2.5 text-xs font-semibold text-white bg-[#00A896] hover:bg-[#028090] rounded-xl shadow-sm transition cursor-pointer"
+                  disabled={isUpdatingPassword}
+                  className="w-1/2 py-2.5 text-xs font-semibold text-white bg-[#00A896] hover:bg-[#028090] rounded-xl shadow-sm transition cursor-pointer flex items-center justify-center gap-1.5 disabled:opacity-50"
                 >
-                  Actualizar
+                  {isUpdatingPassword ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span>Guardando...</span>
+                    </>
+                  ) : (
+                    'Actualizar'
+                  )}
                 </button>
               </div>
             </form>
@@ -407,33 +613,15 @@ export const SecurityPrivacyScreen: React.FC<SecurityPrivacyScreenProps> = ({
             </div>
 
             <div className="space-y-2.5 mt-4">
-              {(
-                [
-                  {
-                    value: 'Solo reservas confirmadas',
-                    desc: 'Recomendado. Solo los pasajeros o conductores con reserva pagada verán tu número.',
-                  },
-                  {
-                    value: 'Visible para miembros verificados',
-                    desc: 'Cualquier usuario con DNI validado podrá ver tu teléfono de contacto.',
-                  },
-                  {
-                    value: 'Oculto siempre (chat interno)',
-                    desc: 'Tu número nunca se comparte. Toda coordinación se realizará por chat.',
-                  },
-                ] as const
-              ).map((opt) => {
-                const isSelected = phoneVisibility === opt.value;
+              {PHONE_VISIBILITY_OPTIONS.map((opt) => {
+                const isSelected = phoneVisibilityCode === opt.code;
                 return (
                   <button
-                    key={opt.value}
+                    key={opt.code}
                     type="button"
-                    onClick={() => {
-                      setPhoneVisibility(opt.value);
-                      setIsPhoneModalOpen(false);
-                      showToast(`Visibilidad actualizada: "${opt.value}"`);
-                    }}
-                    className={`w-full p-3.5 rounded-xl border text-left flex items-start justify-between transition cursor-pointer ${
+                    disabled={isSavingPrivacy}
+                    onClick={() => void handleSelectPhoneVisibility(opt)}
+                    className={`w-full p-3.5 rounded-xl border text-left flex items-start justify-between transition cursor-pointer disabled:opacity-60 ${
                       isSelected
                         ? 'border-[#00A896] bg-[#E6F7F5]/40'
                         : 'border-gray-200 hover:bg-gray-50'

@@ -34,6 +34,13 @@ var domainErrorTable = []ErrorSpec{
 	{Err: domain.ErrInvalidCredentials, StatusCode: http.StatusUnauthorized, Code: "INVALID_CREDENTIALS", Message: "Credenciales de acceso inválidas"},
 	{Err: domain.ErrInvalidToken, StatusCode: http.StatusUnauthorized, Code: "INVALID_TOKEN", Message: "Token no válido o mal formado"},
 	{Err: domain.ErrTokenExpired, StatusCode: http.StatusUnauthorized, Code: "TOKEN_EXPIRED", Message: "El token de acceso ha expirado"},
+	{Err: domain.ErrInvalidActionToken, StatusCode: http.StatusBadRequest, Code: "INVALID_ACTION_TOKEN", Message: "El enlace o código de verificación/recuperación no es válido"},
+	{Err: domain.ErrActionTokenExpired, StatusCode: http.StatusGone, Code: "ACTION_TOKEN_EXPIRED", Message: "El enlace o código ha expirado; solicitá uno nuevo"},
+	{Err: domain.ErrTokenAlreadyUsed, StatusCode: http.StatusBadRequest, Code: "TOKEN_ALREADY_USED", Message: "Este enlace o código ya fue utilizado o revocado"},
+	{Err: domain.ErrEmailNotVerified, StatusCode: http.StatusForbidden, Code: "EMAIL_NOT_VERIFIED", Message: "Debes verificar tu correo electrónico antes de continuar"},
+	{Err: domain.ErrWeakPassword, StatusCode: http.StatusBadRequest, Code: "WEAK_PASSWORD", Message: "La contraseña debe tener entre 8 y 72 caracteres"},
+	{Err: domain.ErrSamePassword, StatusCode: http.StatusBadRequest, Code: "SAME_PASSWORD", Message: "La nueva contraseña debe ser diferente a la contraseña actual"},
+	{Err: domain.ErrCurrentPasswordInvalid, StatusCode: http.StatusBadRequest, Code: "INVALID_CURRENT_PASSWORD", Message: "La contraseña actual ingresada es incorrecta"},
 	{Err: domain.ErrSessionExpired, StatusCode: http.StatusUnauthorized, Code: "SESSION_EXPIRED", Message: "La sesión ha expirado tras 20 minutos de inactividad o límite de tiempo"},
 	{Err: domain.ErrUnauthorized, StatusCode: http.StatusForbidden, Code: "FORBIDDEN", Message: "No tienes autorización para realizar esta operación"},
 	{Err: domain.ErrForbidden, StatusCode: http.StatusForbidden, Code: "FORBIDDEN", Message: "Acceso denegado"},
@@ -52,6 +59,7 @@ var domainErrorTable = []ErrorSpec{
 	{Err: domain.ErrDriverKYCRequired, StatusCode: http.StatusForbidden, Code: "DRIVER_KYC_REQUIRED", Message: "Es obligatorio completar y aprobar la verificación de identidad biométrica (DNI y selfie 3D) antes de continuar"},
 	{Err: domain.ErrDriverNotActive, StatusCode: http.StatusForbidden, Code: "DRIVER_NOT_ACTIVE", Message: "El usuario no cuenta con rol de conductor activo o no ha completado la verificación KYC"},
 	{Err: domain.ErrDriverPhoneRequired, StatusCode: http.StatusUnprocessableEntity, Code: "DRIVER_PHONE_REQUIRED", Message: "El conductor no posee un número de teléfono válido registrado"},
+	{Err: domain.ErrInvalidDocumentData, StatusCode: http.StatusBadRequest, Code: "INVALID_DOCUMENT", Message: "La imagen o documento adjunto no es válido o supera el tamaño máximo permitido (5 MB)"},
 	{Err: domain.ErrMaxRetriesExceeded, StatusCode: http.StatusUnprocessableEntity, Code: "PENDING_MANUAL_REVIEW", Message: "Se ha superado el máximo de 3 reintentos automatizados. Tu solicitud ha sido derivada a revisión manual por nuestra mesa de control"},
 
 	// Vehículos
@@ -120,6 +128,7 @@ var domainErrorTable = []ErrorSpec{
 	{Err: domain.ErrInvalidMoneyFormat, StatusCode: http.StatusBadRequest, Code: "INVALID_MONEY_FORMAT", Message: "Formato monetario inválido"},
 	{Err: domain.ErrInvalidStatus, StatusCode: http.StatusBadRequest, Code: "INVALID_STATUS", Message: "El valor de estado proporcionado no es válido"},
 	{Err: domain.ErrInvalidPricingConfig, StatusCode: http.StatusBadRequest, Code: "INVALID_PRICING_CONFIG", Message: "Los parámetros de tarifas, comisiones o reparto de cancelación son inválidos"},
+	{Err: domain.ErrNotificationNotFound, StatusCode: http.StatusNotFound, Code: "NOTIFICATION_NOT_FOUND", Message: "Notificación no encontrada"},
 }
 
 // respondError resuelve cualquier error devuelto por la capa de servicio usando la tabla centralizada

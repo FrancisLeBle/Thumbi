@@ -374,3 +374,35 @@ func TestDisputeRepository_List(t *testing.T) {
 		mockDB.AssertExpectations(t)
 	})
 }
+
+func TestDisputeRepository_ListByUserID(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	disp1ID := uuid.MustParse("01933e3d-0000-7000-8000-000000000001")
+	esc1ID := uuid.MustParse("01933e3d-0000-7000-8000-000000000011")
+	b1ID := uuid.MustParse("01933e3d-0000-7000-8000-000000000021")
+	t1ID := uuid.MustParse("01933e3d-0000-7000-8000-000000000031")
+	p1ID := uuid.MustParse("01933e3d-0000-7000-8000-000000000041")
+	d1ID := uuid.MustParse("01933e3d-0000-7000-8000-000000000051")
+
+	t.Run("filtra disputas por participante o conductor del viaje", func(t *testing.T) {
+		mockDB := new(MockDBExecutor)
+		repo := postgres.NewDisputeRepository(mockDB)
+
+		mockRows := NewMockRows([][]any{
+			{disp1ID, esc1ID, b1ID, t1ID, p1ID, d1ID, "NO_SHOW", "No vino", []string{}, "OPENED", nil, nil, nil, now, now},
+		})
+
+		mockDB.On("Query", ctx, mock.MatchedBy(func(sql string) bool {
+			return strings.Contains(sql, "INNER JOIN trips t ON t.id = d.trip_id") &&
+				strings.Contains(sql, "WHERE d.reporter_id = $1 OR d.defendant_id = $1 OR t.driver_id = $1") &&
+				strings.Contains(sql, "LIMIT $2 OFFSET $3")
+		}), []any{p1ID, 20, 0}).Return(mockRows, nil)
+
+		disputes, err := repo.ListByUserID(ctx, p1ID, 20, 0)
+		require.NoError(t, err)
+		require.Len(t, disputes, 1)
+		assert.Equal(t, disp1ID, disputes[0].ID)
+		mockDB.AssertExpectations(t)
+	})
+}

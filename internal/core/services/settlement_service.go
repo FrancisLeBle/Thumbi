@@ -92,6 +92,34 @@ func (s *SettlementService) CreatePaymentIntent(ctx context.Context, bookingID u
 	return result, nil
 }
 
+// VerifyPayment consulta el pago de forma autoritativa en la pasarela cuando implementa ports.PaymentVerifier.
+// Si la pasarela no implementa PaymentVerifier (ej. MockPaymentGateway), delega en ConfirmPayment y retorna nil.
+func (s *SettlementService) VerifyPayment(ctx context.Context, gatewayRef string) (*ports.VerifiedPayment, error) {
+	if strings.TrimSpace(gatewayRef) == "" || s.paymentGateway == nil {
+		return nil, domain.ErrPaymentFailed
+	}
+
+	if verifier, ok := s.paymentGateway.(ports.PaymentVerifier); ok {
+		verified, err := verifier.VerifyPayment(ctx, gatewayRef)
+		if err != nil || verified == nil {
+			if err != nil {
+				return nil, err
+			}
+			return nil, domain.ErrPaymentFailed
+		}
+		if !verified.Approved {
+			return nil, domain.ErrPaymentFailed
+		}
+		return verified, nil
+	}
+
+	confirmed, err := s.paymentGateway.ConfirmPayment(ctx, gatewayRef)
+	if err != nil || !confirmed {
+		return nil, domain.ErrPaymentFailed
+	}
+	return nil, nil
+}
+
 // ConfirmPayment verifica y acredita la captura de fondos ante la pasarela de pagos.
 func (s *SettlementService) ConfirmPayment(ctx context.Context, gatewayRef string) error {
 	if strings.TrimSpace(gatewayRef) == "" || s.paymentGateway == nil {

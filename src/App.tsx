@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Loader2 } from 'lucide-react';
 import { WelcomeScreen } from './screens/WelcomeScreen';
 import { LoginScreen } from './screens/LoginScreen';
@@ -6,7 +6,12 @@ import { RegisterScreen } from './screens/RegisterScreen';
 import { IdentityVerificationScreen } from './screens/IdentityVerificationScreen';
 import { HomeScreen, SearchQueryParams } from './screens/HomeScreen';
 import { SearchResultsScreen } from './screens/SearchResultsScreen';
-import { BookingScreen, BookingTripDetails } from './screens/BookingScreen';
+import {
+  BookingScreen,
+  BookingTripDetails,
+  PENDING_MP_BOOKING_STORAGE_KEY,
+  StoredPendingMpBookingContext,
+} from './screens/BookingScreen';
 import { PublishTripScreen } from './screens/PublishTripScreen';
 import { MyTripsScreen } from './screens/MyTripsScreen';
 import { ProfileScreen } from './screens/ProfileScreen';
@@ -19,7 +24,12 @@ import { Booking, TripSearchResult } from './types';
 import { UserProvider, useUser } from './context/UserContext';
 import { TripProvider } from './context/TripContext';
 import { ToastProvider, useToast } from './context/ToastContext';
-import { hasValidAuthToken } from './services/apiClient';
+import { ApiClientError, hasValidAuthToken } from './services/apiClient';
+import { authService } from './services/authService';
+import { bookingService } from './services/bookingService';
+import { getErrorMessage } from './utils/errorHelpers';
+import { getTodayLocalDate } from './utils/dateHelpers';
+import { BottomNav, BottomNavTab } from './components/BottomNav';
 
 export type AppView =
   | 'home'
@@ -49,11 +59,10 @@ function mapTripSearchResultToBookingDetails(result: TripSearchResult): BookingT
   return {
     id: result.id,
     driverId: result.driverId,
-    driverName: result.driverName,
+    driverName: result.driverFirstName || result.driverName,
     driverRating: result.driverRating,
     driverReviewsCount: result.driverReviewsCount,
     driverVerified: result.driverVerified,
-    driverPhoneNumber: result.driverPhoneNumber,
     carModel: result.carModel,
     carColor: result.carColor,
     durationMinutes: result.durationMinutes,
@@ -72,6 +81,7 @@ function AppContent() {
     isAuthenticated,
     isAuthChecking,
     updateProfile,
+    refreshProfile,
     loginFromAuthResponse,
     logout,
   } = useUser();
@@ -81,22 +91,204 @@ function AppContent() {
     hasValidAuthToken() ? 'home' : 'welcome'
   );
   const [pendingProtectedView, setPendingProtectedView] = useState<AppView | null>(null);
-  const [searchParams, setSearchParams] = useState<SearchQueryParams>({
+  const [initialResetToken, setInitialResetToken] = useState<string | null>(null);
+  const handledUrlActionRef = useRef<boolean>(false);
+  const [searchParams, setSearchParams] = useState<SearchQueryParams>(() => ({
     origin: 'Palermo (Plaza Italia)',
     destination: 'Pilar (Km 50 / Palmas del Pilar)',
     originLat: -34.5815,
     originLng: -58.4208,
     destinationLat: -34.4587,
     destinationLng: -58.9142,
-    date: '2026-09-17',
+    date: getTodayLocalDate(),
     seats: 1,
-  });
+  }));
   const [selectedTrip, setSelectedTrip] = useState<BookingTripDetails | null>(null);
+  const [mpReturnParams, setMpReturnParams] = useState<{
+    status: 'approved' | 'pending' | 'failure';
+    bookingId: string;
+    paymentId?: string;
+  } | null>(null);
+  const [restoredMpBooking, setRestoredMpBooking] = useState<Booking | null>(null);
+  const [restoredMpStatus, setRestoredMpStatus] = useState<
+    'approved' | 'pending' | 'failure' | null
+  >(null);
   const [isManagingCreatedTrip, setIsManagingCreatedTrip] = useState<boolean>(false);
   const [isOnboardingFlow, setIsOnboardingFlow] = useState<boolean>(false);
   const [addVehicleReturnView, setAddVehicleReturnView] = useState<AppView>('profile');
 
   const hasActiveSession = isAuthenticated && hasValidAuthToken();
+
+  useEffect(() => {
+    if (handledUrlActionRef.current || typeof window === 'undefined') return;
+    handledUrlActionRef.current = true;
+
+    const url = new URL(window.location.href);
+    const verifyToken = url.searchParams.get('verify_token')?.trim();
+    const resetToken = url.searchParams.get('reset_token')?.trim();
+    const mpStatusRaw = url.searchParams.get('mp_status')?.trim();
+    const mpBookingId = (
+      url.searchParams.get('booking_id') || url.searchParams.get('external_reference')
+    )?.trim();
+    const rawPaymentId = (
+      url.searchParams.get('payment_id') || url.searchParams.get('collection_id')
+    )?.trim();
+    const mpPaymentId =
+      rawPaymentId && rawPaymentId !== 'null' && rawPaymentId !== 'undefined'
+        ? rawPaymentId
+        : undefined;
+    const normalizedMpStatus: 'approved' | 'pending' | 'failure' | null =
+      mpStatusRaw === 'approved' || mpStatusRaw === 'pending' || mpStatusRaw === 'failure'
+        ? mpStatusRaw
+        : null;
+
+    if (!verifyToken && !resetToken && !(normalizedMpStatus && mpBookingId)) return;
+
+    [
+      'verify_token',
+      'reset_token',
+      'mp_status',
+      'booking_id',
+      'payment_id',
+      'collection_id',
+      'collection_status',
+      'status',
+      'external_reference',
+      'preference_id',
+      'payment_type',
+      'merchant_order_id',
+      'processing_mode',
+      'site_id',
+    ].forEach((param) => url.searchParams.delete(param));
+
+    const cleanRelative = `${url.pathname}${url.searchParams.toString() ? `?${url.searchParams.toString()}` : ''}${url.hash}`;
+    window.history.replaceState({}, '', cleanRelative || '/');
+
+    if (verifyToken) {
+      void (async () => {
+        try {
+          await authService.verifyEmail(verifyToken);
+          if (hasValidAuthToken()) {
+            await refreshProfile();
+          }
+          showToast('¡Tu correo electrónico fue verificado con éxito!', 'success');
+        } catch (err: unknown) {
+          const msg =
+            err instanceof ApiClientError
+              ? getErrorMessage(err.code, err.message)
+              : 'No se pudo verificar el enlace de correo.';
+          showToast(msg, 'error');
+        }
+      })();
+      return;
+    }
+
+    if (resetToken) {
+      setInitialResetToken(resetToken);
+      setCurrentAppView('login');
+      return;
+    }
+
+    if (normalizedMpStatus && mpBookingId) {
+      setMpReturnParams({
+        status: normalizedMpStatus,
+        bookingId: mpBookingId,
+        paymentId: mpPaymentId,
+      });
+    }
+  }, [refreshProfile, showToast]);
+
+  useEffect(() => {
+    if (isAuthChecking || !hasActiveSession || !mpReturnParams) return;
+
+    const currentReturn = mpReturnParams;
+    setMpReturnParams(null);
+
+    let storedTrip: BookingTripDetails | null = null;
+    try {
+      const rawStored = sessionStorage.getItem(PENDING_MP_BOOKING_STORAGE_KEY);
+      if (rawStored) {
+        const parsed = JSON.parse(rawStored) as Partial<StoredPendingMpBookingContext>;
+        if (parsed.bookingId === currentReturn.bookingId && parsed.trip) {
+          storedTrip = parsed.trip;
+        }
+      }
+    } catch {
+      // ignore malformed storage
+    }
+
+    void (async () => {
+      try {
+        let resolvedBooking: Booking;
+        if (currentReturn.status === 'approved' && currentReturn.paymentId) {
+          try {
+            const confirmRes = await bookingService.confirmPayment(
+              currentReturn.bookingId,
+              currentReturn.paymentId
+            );
+            resolvedBooking = confirmRes.booking;
+          } catch {
+            resolvedBooking = await bookingService.getBookingById(currentReturn.bookingId);
+          }
+        } else {
+          resolvedBooking = await bookingService.getBookingById(currentReturn.bookingId);
+        }
+
+        if (storedTrip) {
+          setSelectedTrip(storedTrip);
+        } else if (resolvedBooking.tripSummary) {
+          const seatsCount = Math.max(
+            1,
+            resolvedBooking.seatsRequested || resolvedBooking.seatsBooked || 1
+          );
+          const baseTotal =
+            typeof resolvedBooking.baseAmount === 'number'
+              ? resolvedBooking.baseAmount
+              : resolvedBooking.baseAmount?.amount
+                ? resolvedBooking.baseAmount.amount / 100
+                : 0;
+          setSelectedTrip({
+            id: resolvedBooking.tripSummary.tripId || resolvedBooking.tripId,
+            driverId: resolvedBooking.tripSummary.driverId,
+            driverName: resolvedBooking.tripSummary.driverFullName,
+            carModel:
+              [
+                resolvedBooking.tripSummary.vehicleBrand,
+                resolvedBooking.tripSummary.vehicleModel,
+              ]
+                .filter(Boolean)
+                .join(' ') || 'Vehículo verificado',
+            carPlate: resolvedBooking.tripSummary.vehiclePlate,
+            origin: resolvedBooking.tripSummary.originTitle,
+            destination: resolvedBooking.tripSummary.destinationTitle,
+            departureTime: resolvedBooking.tripSummary.departureTime,
+            pricePerSeat: baseTotal > 0 ? Math.round(baseTotal / seatsCount) : 0,
+            availableSeats: seatsCount,
+            status: 'PUBLISHED',
+          });
+        }
+
+        if (resolvedBooking.status === 'CONFIRMED' || resolvedBooking.status === 'COMPLETED') {
+          try {
+            sessionStorage.removeItem(PENDING_MP_BOOKING_STORAGE_KEY);
+          } catch {
+            // ignore storage errors
+          }
+        }
+
+        setRestoredMpStatus(currentReturn.status);
+        setRestoredMpBooking(resolvedBooking);
+        setCurrentAppView('booking');
+      } catch (err: unknown) {
+        const msg =
+          err instanceof ApiClientError
+            ? getErrorMessage(err.code, err.message)
+            : 'No pudimos recuperar tu reserva luego del pago en Mercado Pago.';
+        showToast(msg, 'error');
+        setCurrentAppView('trips');
+      }
+    })();
+  }, [isAuthChecking, hasActiveSession, mpReturnParams, showToast]);
 
   const redirectToLogin = useCallback(
     (intendedView?: AppView, message?: string) => {
@@ -149,8 +341,16 @@ function AppContent() {
 
   const handleLogout = useCallback(async () => {
     await logout();
+    try {
+      sessionStorage.removeItem(PENDING_MP_BOOKING_STORAGE_KEY);
+    } catch {
+      // ignore storage errors
+    }
     setPendingProtectedView(null);
     setSelectedTrip(null);
+    setMpReturnParams(null);
+    setRestoredMpBooking(null);
+    setRestoredMpStatus(null);
     setIsManagingCreatedTrip(false);
     setIsOnboardingFlow(false);
     setAddVehicleReturnView('profile');
@@ -159,7 +359,7 @@ function AppContent() {
 
   if (isAuthChecking) {
     return (
-      <div className="min-h-screen w-full bg-[#F8FAFC] text-[#1A1A1A] flex flex-col items-center justify-center font-sans">
+      <div className="min-h-screen w-full bg-[#F7F9FA] text-[#1A1A1A] flex flex-col items-center justify-center font-sans">
         <div className="flex flex-col items-center gap-3">
           <Loader2 className="w-8 h-8 animate-spin text-[#00A896]" />
           <p className="text-sm font-medium text-[#6B7280]">Verificando tu sesión...</p>
@@ -172,11 +372,40 @@ function AppContent() {
   const effectiveView: AppView =
     !hasActiveSession && !PUBLIC_VIEWS.has(currentAppView) ? 'login' : currentAppView;
 
+  const isMainTabbedView =
+    effectiveView === 'home' ||
+    effectiveView === 'search-results' ||
+    effectiveView === 'trips' ||
+    effectiveView === 'publish' ||
+    effectiveView === 'profile';
+
+  const activeBottomTab: BottomNavTab =
+    effectiveView === 'trips'
+      ? 'trips'
+      : effectiveView === 'publish'
+        ? 'publish'
+        : effectiveView === 'profile'
+          ? 'profile'
+          : 'search';
+
+  const handleBottomTabChange = (tab: BottomNavTab) => {
+    setIsManagingCreatedTrip(false);
+    if (tab === 'publish') {
+      navigateTo('publish', 'Debes iniciar sesión antes de publicar un viaje.');
+    } else if (tab === 'trips') {
+      navigateTo('trips');
+    } else if (tab === 'profile') {
+      navigateTo('profile');
+    } else {
+      navigateTo('home');
+    }
+  };
+
   return (
-    <div className="min-h-screen w-full bg-[#F8FAFC] text-[#1A1A1A] flex flex-col font-sans selection:bg-[#00A896] selection:text-white antialiased overflow-x-hidden">
+    <div className="min-h-screen w-full bg-[#F7F9FA] text-[#1A1A1A] flex flex-col font-sans selection:bg-[#00A896] selection:text-white antialiased overflow-x-hidden">
       {/* Contenedor adaptativo: 100% full-screen en celulares, fluido y elegante en tablets y pantallas grandes */}
-      <div className="w-full flex-1 flex flex-col items-center justify-start bg-[#F8FAFC]">
-        <div className="w-full min-h-screen flex flex-col bg-[#F8FAFC]">
+      <div className="w-full flex-1 flex flex-col items-center justify-start bg-[#F7F9FA]">
+        <div className="w-full min-h-screen flex flex-col bg-[#F7F9FA]">
           {effectiveView === 'welcome' && (
             <WelcomeScreen
               onLoginClick={() => navigateTo('login')}
@@ -212,6 +441,8 @@ function AppContent() {
 
           {effectiveView === 'login' && (
             <LoginScreen
+              initialResetToken={initialResetToken}
+              onResetTokenConsumed={() => setInitialResetToken(null)}
               onNavigateToRegister={() => navigateTo('register')}
               onNavigateToWelcome={() => navigateTo('welcome')}
               onLoginSuccess={async (authData) => {
@@ -243,9 +474,13 @@ function AppContent() {
               userEmail={user?.email || ''}
               userName={user?.name || 'Usuario'}
               totalSteps={isOnboardingFlow && user?.role === 'DRIVER' ? 3 : 2}
-              onBack={() => navigateTo('register')}
+              onBack={() => navigateTo(isOnboardingFlow ? 'register' : 'profile')}
               onVerificationSuccess={() => {
-                if (isOnboardingFlow && user?.role === 'DRIVER') {
+                if (
+                  isOnboardingFlow &&
+                  user?.role === 'DRIVER' &&
+                  user?.kycStatus === 'APPROVED'
+                ) {
                   setAddVehicleReturnView('identity-verification');
                   navigateTo('add-vehicle');
                   return;
@@ -297,9 +532,19 @@ function AppContent() {
           {effectiveView === 'booking' && hasActiveSession && (
             <BookingScreen
               trip={selectedTrip || undefined}
+              restoredBooking={restoredMpBooking}
+              initialMpReturnStatus={restoredMpStatus}
+              onRestoredBookingConsumed={() => {
+                setRestoredMpBooking(null);
+                setRestoredMpStatus(null);
+              }}
               onBack={() => navigateTo('search-results')}
               onNavigateToTrips={() => navigateTo('trips')}
               onNavigateToHome={() => navigateTo('home')}
+              onNavigateToPublish={() =>
+                navigateTo('publish', 'Debes iniciar sesión antes de publicar un viaje.')
+              }
+              onNavigateToProfile={() => navigateTo('profile')}
               onBookingSuccess={(_newBooking: Booking) => {
                 navigateTo('trips');
               }}
@@ -309,7 +554,9 @@ function AppContent() {
 
           {effectiveView === 'publish' && hasActiveSession && (() => {
             const activeVehicle =
-              user?.vehicles?.find((v) => v.isActive) || user?.vehicles?.[0];
+              user?.vehicles?.find((v) => v.isActive && v.status === 'APPROVED') ||
+              user?.vehicles?.find((v) => v.status === 'APPROVED');
+            const hasUnapprovedVehicle = Boolean(user?.vehicles?.length) && !activeVehicle;
             return (
               <PublishTripScreen
                 onBack={() => navigateTo('home')}
@@ -324,10 +571,18 @@ function AppContent() {
                   setAddVehicleReturnView('publish');
                   navigateTo('add-vehicle');
                 }}
+                onNavigateToIdentityVerification={() => {
+                  setIsOnboardingFlow(false);
+                  navigateTo('identity-verification');
+                }}
                 onRequireAuth={(msg) => redirectToLogin('publish', msg)}
+                kycStatus={user?.kycStatus}
+                userPhone={user?.phone}
+                hasUnapprovedVehicle={hasUnapprovedVehicle}
                 userVehicle={
                   activeVehicle
                     ? {
+                        id: activeVehicle.id,
                         model: `${activeVehicle.brand} ${activeVehicle.model}`,
                         plate: activeVehicle.plate,
                         color: activeVehicle.color,
@@ -389,6 +644,10 @@ function AppContent() {
                 setAddVehicleReturnView('profile');
                 navigateTo('add-vehicle');
               }}
+              onNavigateToIdentityVerification={() => {
+                setIsOnboardingFlow(false);
+                navigateTo('identity-verification');
+              }}
             />
           )}
 
@@ -417,6 +676,10 @@ function AppContent() {
           {effectiveView === 'add-vehicle' && hasActiveSession && (
             <AddVehicleScreen
               isOnboarding={isOnboardingFlow}
+              onNavigateToIdentityVerification={() => {
+                setIsOnboardingFlow(false);
+                navigateTo('identity-verification');
+              }}
               onBack={() => {
                 if (isOnboardingFlow) {
                   navigateTo('identity-verification');
@@ -454,6 +717,26 @@ function AppContent() {
           )}
         </div>
       </div>
+
+      {hasActiveSession && isMainTabbedView && (
+        <BottomNav
+          activeTab={activeBottomTab}
+          onTabChange={handleBottomTabChange}
+          isDriver={user?.role === 'DRIVER'}
+          isAuthenticated={hasActiveSession}
+          onUnauthorizedNavigation={(tab) => {
+            const target: AppView =
+              tab === 'publish'
+                ? 'publish'
+                : tab === 'trips'
+                  ? 'trips'
+                  : tab === 'profile'
+                    ? 'profile'
+                    : 'home';
+            redirectToLogin(target, 'Debes iniciar sesión para continuar.');
+          }}
+        />
+      )}
     </div>
   );
 }

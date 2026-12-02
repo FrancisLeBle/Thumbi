@@ -84,6 +84,7 @@ func TestTripService_CreateTrip(t *testing.T) {
 			ID:             driverID,
 			Email:          "driver@test.com",
 			Phone:          "+54 9 11 5555-1234",
+			KYCStatus:      domain.KYCStatusApproved,
 			IsDriverActive: true,
 		}
 		mockUserRepo.On("GetByID", ctx, driverID).Return(activeDriver, nil)
@@ -92,6 +93,7 @@ func TestTripService_CreateTrip(t *testing.T) {
 			ID:           vehicleID,
 			UserID:       driverID,
 			Status:       domain.VehicleStatusPendingVerification,
+			IsActive:     true,
 			SeatCapacity: 4,
 		}
 		mockVehRepo.On("GetByID", ctx, vehicleID).Return(pendingVehicle, nil)
@@ -105,6 +107,58 @@ func TestTripService_CreateTrip(t *testing.T) {
 		mockVehRepo.AssertExpectations(t)
 	})
 
+	t.Run("falla si el conductor no tiene KYC aprobado (RF-09)", func(t *testing.T) {
+		mockUserRepo := new(MockUserRepository)
+		mockVehRepo := new(MockVehicleRepository)
+		mockTripRepo := new(MockTripRepository)
+		mockRouting := new(MockRoutingProvider)
+
+		unverifiedDriver := &domain.User{
+			ID:             driverID,
+			Email:          "driver@test.com",
+			Phone:          "+54 9 11 5555-1234",
+			KYCStatus:      domain.KYCStatusPendingVerification,
+			IsDriverActive: true,
+		}
+		mockUserRepo.On("GetByID", ctx, driverID).Return(unverifiedDriver, nil)
+
+		svc := services.NewTripService(mockTripRepo, mockUserRepo, mockVehRepo, mockRouting, nil)
+
+		trip, err := svc.CreateTrip(ctx, validInput)
+		assert.Nil(t, trip)
+		assert.ErrorIs(t, err, domain.ErrDriverKYCRequired)
+	})
+
+	t.Run("falla si el vehículo está aprobado pero inactivo", func(t *testing.T) {
+		mockUserRepo := new(MockUserRepository)
+		mockVehRepo := new(MockVehicleRepository)
+		mockTripRepo := new(MockTripRepository)
+		mockRouting := new(MockRoutingProvider)
+
+		activeDriver := &domain.User{
+			ID:             driverID,
+			Phone:          "+54 9 11 5555-1234",
+			KYCStatus:      domain.KYCStatusApproved,
+			IsDriverActive: true,
+		}
+		mockUserRepo.On("GetByID", ctx, driverID).Return(activeDriver, nil)
+
+		inactiveVeh := &domain.Vehicle{
+			ID:           vehicleID,
+			UserID:       driverID,
+			Status:       domain.VehicleStatusApproved,
+			IsActive:     false,
+			SeatCapacity: 4,
+		}
+		mockVehRepo.On("GetByID", ctx, vehicleID).Return(inactiveVeh, nil)
+
+		svc := services.NewTripService(mockTripRepo, mockUserRepo, mockVehRepo, mockRouting, nil)
+
+		trip, err := svc.CreateTrip(ctx, validInput)
+		assert.Nil(t, trip)
+		assert.ErrorIs(t, err, domain.ErrVehicleNotAvailable)
+	})
+
 	t.Run("falla si el precio fijado supera el Cap Price no lucrativo (RF-07)", func(t *testing.T) {
 		mockUserRepo := new(MockUserRepository)
 		mockVehRepo := new(MockVehicleRepository)
@@ -114,6 +168,7 @@ func TestTripService_CreateTrip(t *testing.T) {
 		activeDriver := &domain.User{
 			ID:             driverID,
 			Phone:          "+54 9 11 5555-1234",
+			KYCStatus:      domain.KYCStatusApproved,
 			IsDriverActive: true,
 		}
 		mockUserRepo.On("GetByID", ctx, driverID).Return(activeDriver, nil)
@@ -122,6 +177,7 @@ func TestTripService_CreateTrip(t *testing.T) {
 			ID:           vehicleID,
 			UserID:       driverID,
 			Status:       domain.VehicleStatusApproved,
+			IsActive:     true,
 			SeatCapacity: 4,
 		}
 		mockVehRepo.On("GetByID", ctx, vehicleID).Return(approvedVeh, nil)
@@ -148,6 +204,7 @@ func TestTripService_CreateTrip(t *testing.T) {
 		activeDriver := &domain.User{
 			ID:             driverID,
 			Phone:          "+54 9 11 5555-1234",
+			KYCStatus:      domain.KYCStatusApproved,
 			IsDriverActive: true,
 		}
 		mockUserRepo.On("GetByID", ctx, driverID).Return(activeDriver, nil)
@@ -156,6 +213,7 @@ func TestTripService_CreateTrip(t *testing.T) {
 			ID:           vehicleID,
 			UserID:       driverID,
 			Status:       domain.VehicleStatusApproved,
+			IsActive:     true,
 			SeatCapacity: 4,
 		}
 		mockVehRepo.On("GetByID", ctx, vehicleID).Return(approvedVeh, nil)
@@ -198,6 +256,7 @@ func TestTripService_CreateTrip(t *testing.T) {
 			ID:             driverID,
 			Email:          "driver@test.com",
 			Phone:          "",
+			KYCStatus:      domain.KYCStatusApproved,
 			IsDriverActive: true,
 		}
 		mockUserRepo.On("GetByID", ctx, driverID).Return(driverNoPhone, nil)
@@ -220,6 +279,7 @@ func TestTripService_CreateTrip(t *testing.T) {
 		activeDriver := &domain.User{
 			ID:             driverID,
 			Phone:          "+54 9 11 5555-1234",
+			KYCStatus:      domain.KYCStatusApproved,
 			IsDriverActive: true,
 		}
 		mockUserRepo.On("GetByID", ctx, driverID).Return(activeDriver, nil)
@@ -228,6 +288,7 @@ func TestTripService_CreateTrip(t *testing.T) {
 			ID:           vehicleID,
 			UserID:       driverID,
 			Status:       domain.VehicleStatusApproved,
+			IsActive:     true,
 			SeatCapacity: 4,
 		}
 		mockVehRepo.On("GetByID", ctx, vehicleID).Return(approvedVeh, nil)
@@ -287,17 +348,15 @@ func TestTripService_SearchTrips(t *testing.T) {
 	record := ports.MatchedTripRecord{
 		Trip:                 mockTrip,
 		DriverFirstName:      "Carlos",
-		DriverLastName:       "Gómez",
 		DriverAvatarURL:      "https://example.com/avatar.jpg",
 		VehicleBrand:         "Toyota",
 		VehicleModel:         "Corolla",
-		VehiclePlate:         "AF123JK",
 		RoutePreviewPolyline: "p`~rE~lxbJc~kH|m}M",
 		PickupWalkDistanceM:  450.0,
 		DropoffWalkDistanceM: 820.0,
 	}
 
-	t.Run("retorna resultados coincidentes mapeados a DTOs", func(t *testing.T) {
+	t.Run("retorna resultados coincidentes mapeados a DTOs sin exponer apellido ni patente", func(t *testing.T) {
 		mockTripRepo := new(MockTripRepository)
 		mockUserRepo := new(MockUserRepository)
 		mockVehRepo := new(MockVehicleRepository)
@@ -322,7 +381,7 @@ func TestTripService_SearchTrips(t *testing.T) {
 
 		res := results[0]
 		assert.Equal(t, tripID, res.ID)
-		assert.Equal(t, "Carlos Gómez", res.DriverFullName)
+		assert.Equal(t, "Carlos", res.DriverFirstName)
 		assert.Equal(t, "Toyota", res.VehicleBrand)
 		assert.Equal(t, 450.0, res.PickupWalkDistanceM)
 		assert.Equal(t, 820.0, res.DropoffWalkDistanceM)
@@ -331,6 +390,78 @@ func TestTripService_SearchTrips(t *testing.T) {
 		assert.Equal(t, domain.MoneyFromCents(1050000, domain.CurrencyARS), res.PricePerSeat)
 
 		mockTripRepo.AssertExpectations(t)
+	})
+}
+
+func TestTripService_GetTripByID(t *testing.T) {
+	ctx := context.Background()
+	tripID := uuid.MustParse("01960000-0000-7000-8000-000000000399")
+	driverID := uuid.MustParse("01960000-0000-7000-8000-000000000199")
+	vehicleID := uuid.MustParse("01960000-0000-7000-8000-000000000299")
+
+	cOrig, _ := domain.NewCoordinates(-34.6037, -58.3816)
+	cDest, _ := domain.NewCoordinates(-32.9468, -60.6393)
+	routeLine, _ := domain.NewLineString([]domain.Coordinates{cOrig, cDest})
+	departure := time.Now().UTC().Add(24 * time.Hour)
+
+	mockTrip := &domain.Trip{
+		ID:                   tripID,
+		DriverID:             driverID,
+		VehicleID:            vehicleID,
+		OriginTitle:          "Buenos Aires",
+		DestinationTitle:     "Rosario",
+		RoutePath:            routeLine,
+		DepartureTime:        departure,
+		EstimatedArrivalTime: departure.Add(4 * time.Hour),
+		TotalDistanceKm:      300.0,
+		TotalDurationMinutes: 240,
+		TotalSeatsOffered:    3,
+		AvailableSeats:       2,
+		Currency:             domain.CurrencyARS,
+		PricePerSeat:         domain.MoneyFromCents(1050000, domain.CurrencyARS),
+		CapPricePerSeat:      domain.MoneyFromCents(1138500, domain.CurrencyARS),
+		Status:               domain.TripStatusPublished,
+	}
+
+	t.Run("enmascara datos sensibles del conductor y vehículo en el detalle pre-reserva", func(t *testing.T) {
+		mockTripRepo := new(MockTripRepository)
+		mockUserRepo := new(MockUserRepository)
+		mockVehRepo := new(MockVehicleRepository)
+		mockRouting := new(MockRoutingProvider)
+
+		mockTripRepo.On("FindByID", ctx, tripID).Return(mockTrip, nil)
+		mockUserRepo.On("GetByID", ctx, driverID).Return(&domain.User{
+			ID:        driverID,
+			FirstName: "Lucía",
+			LastName:  "Fernández",
+			Email:     "lucia@privado.com",
+			Phone:     "+5491199998888",
+			KYCStatus: domain.KYCStatusApproved,
+			RatingAvg: 4.9,
+		}, nil)
+		mockVehRepo.On("GetByID", ctx, vehicleID).Return(&domain.Vehicle{
+			ID:           vehicleID,
+			UserID:       driverID,
+			Brand:        "Volkswagen",
+			Model:        "Golf",
+			Year:         2022,
+			PlateNumber:  "AE999ZZ",
+			Color:        "Gris",
+			SeatCapacity: 4,
+		}, nil)
+
+		svc := services.NewTripService(mockTripRepo, mockUserRepo, mockVehRepo, mockRouting, nil)
+		detail, err := svc.GetTripByID(ctx, tripID)
+
+		require.NoError(t, err)
+		require.NotNil(t, detail)
+		require.NotNil(t, detail.Driver)
+		assert.Equal(t, "Lucía", detail.Driver.FirstName)
+		assert.True(t, detail.Driver.IsVerified)
+		require.NotNil(t, detail.Vehicle)
+		assert.Equal(t, "Volkswagen", detail.Vehicle.Brand)
+		assert.Equal(t, "Golf", detail.Vehicle.Model)
+		assert.Equal(t, "Gris", detail.Vehicle.Color)
 	})
 }
 
@@ -487,6 +618,91 @@ func TestTripService_CompleteTrip(t *testing.T) {
 		mockTripRepo.AssertExpectations(t)
 		mockBookingRepo.AssertExpectations(t)
 		mockEscrowRepo.AssertExpectations(t)
+	})
+
+	t.Run("propaga error si falla la liberación de Escrow dentro de TransactionManager", func(t *testing.T) {
+		mockTripRepo := new(MockTripRepository)
+		mockBookingRepo := new(MockBookingRepository)
+		mockEscrowRepo := new(MockEscrowRepository)
+		mockTx := new(MockTransactionManager)
+
+		tripCopy := *activeTrip
+		mockTripRepo.On("FindByID", ctx, tripID).Return(&tripCopy, nil)
+		mockTx.On("WithinTransaction", ctx).Return(nil)
+		mockTripRepo.On("UpdateStatus", mock.Anything, tripID, domain.TripStatusCompleted).Return(nil)
+
+		confirmedBooking := &domain.Booking{
+			ID:          bookingID,
+			TripID:      tripID,
+			PassengerID: passengerID,
+			SeatsBooked: 2,
+			Currency:    domain.CurrencyARS,
+			TotalPrice:  domain.MoneyFromCents(2000000, domain.CurrencyARS),
+			Status:      domain.BookingStatusConfirmed,
+		}
+		mockBookingRepo.On("GetActiveBookingsByTrip", mock.Anything, tripID).Return([]*domain.Booking{confirmedBooking}, nil)
+		mockBookingRepo.On("UpdateStatus", mock.Anything, bookingID, domain.BookingStatusCompleted, (*string)(nil)).Return(nil)
+
+		escrowTx, _ := domain.NewEscrowTransaction(escrowID, bookingID, tripID, passengerID, driverID, domain.MoneyFromCents(2000000, domain.CurrencyARS), "mp_pay_101")
+		mockEscrowRepo.On("FindByBookingID", mock.Anything, bookingID).Return(escrowTx, nil)
+		mockEscrowRepo.On("UpdateEscrowStatus", mock.Anything, escrowID, domain.EscrowStatusReleased).Return(domain.ErrInvalidEscrowStatus)
+
+		svc := services.NewTripService(mockTripRepo, nil, nil, nil, nil, mockBookingRepo, mockEscrowRepo, mockTx)
+		res, err := svc.CompleteTrip(ctx, tripID, driverID)
+
+		assert.Nil(t, res)
+		assert.Error(t, err)
+		mockTx.AssertExpectations(t)
+		mockEscrowRepo.AssertExpectations(t)
+	})
+}
+
+func TestTripService_GetDriverTrips(t *testing.T) {
+	ctx := context.Background()
+	driverID := uuid.MustParse("01960000-0000-7000-8000-000000000201")
+	tripID := uuid.MustParse("01960000-0000-7000-8000-000000000105")
+	vehicleID := uuid.MustParse("01960000-0000-7000-8000-000000000301")
+
+	t.Run("rechaza driverID vacío con ErrUnauthorized", func(t *testing.T) {
+		mockTripRepo := new(MockTripRepository)
+		svc := services.NewTripService(mockTripRepo, nil, nil, nil, nil)
+
+		res, err := svc.GetDriverTrips(ctx, uuid.Nil, 20, 0)
+		assert.Nil(t, res)
+		assert.ErrorIs(t, err, domain.ErrUnauthorized)
+	})
+
+	t.Run("normaliza paginación y mapea viajes publicados por el conductor", func(t *testing.T) {
+		mockTripRepo := new(MockTripRepository)
+		now := time.Now().UTC()
+		expected := []*domain.Trip{
+			{
+				ID:                   tripID,
+				DriverID:             driverID,
+				VehicleID:            vehicleID,
+				OriginTitle:          "Buenos Aires",
+				DestinationTitle:     "Rosario",
+				TotalSeatsOffered:    4,
+				AvailableSeats:       3,
+				Currency:             domain.CurrencyARS,
+				PricePerSeat:         domain.MoneyFromCents(1250000, domain.CurrencyARS),
+				CapPricePerSeat:      domain.MoneyFromCents(1550000, domain.CurrencyARS),
+				Status:               domain.TripStatusPublished,
+				DepartureTime:        now.Add(12 * time.Hour),
+				EstimatedArrivalTime: now.Add(16 * time.Hour),
+			},
+		}
+
+		mockTripRepo.On("FindByDriverID", ctx, driverID, 100, 0).Return(expected, nil)
+
+		svc := services.NewTripService(mockTripRepo, nil, nil, nil, nil)
+		res, err := svc.GetDriverTrips(ctx, driverID, 500, -3)
+
+		require.NoError(t, err)
+		require.Len(t, res, 1)
+		assert.Equal(t, tripID, res[0].ID)
+		assert.Equal(t, domain.TripStatusPublished, res[0].Status)
+		mockTripRepo.AssertExpectations(t)
 	})
 }
 

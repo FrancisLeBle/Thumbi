@@ -10,7 +10,6 @@ import {
   Headphones,
   AlertTriangle,
   X,
-  MessageSquare,
   CheckCircle2,
   Mail,
   Send,
@@ -352,15 +351,13 @@ export const HelpSupportScreen: React.FC<HelpSupportScreenProps> = ({
                 />
               </div>
 
-              {/* Botón WhatsApp alternativo */}
+              {/* Canal alternativo por correo */}
               <a
-                href="https://wa.me/5491100000000?text=Hola%20Thumbi%20necesito%20ayuda%20con%20la%20app"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="flex items-center justify-center space-x-2 py-2 px-3 rounded-xl bg-[#25D366]/10 text-[#128C7E] text-xs font-semibold hover:bg-[#25D366]/20 transition"
+                href="mailto:soporte@thumbi.app?subject=Ayuda%20Thumbi"
+                className="flex items-center justify-center space-x-2 py-2 px-3 rounded-xl bg-[#E6F7F5] text-[#028090] text-xs font-semibold hover:bg-[#d3f2ee] transition"
               >
-                <MessageSquare className="w-3.5 h-3.5" />
-                <span>O chatear por WhatsApp directo</span>
+                <Mail className="w-3.5 h-3.5" />
+                <span>O escribir a soporte@thumbi.app</span>
               </a>
 
               <div className="pt-2 flex items-center space-x-2.5">

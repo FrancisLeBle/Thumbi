@@ -36,6 +36,7 @@ func TestContactLinkService_GetContactLink(t *testing.T) {
 			Currency:    domain.CurrencyARS,
 			UnitPrice:   domain.MoneyFromCents(150000, domain.CurrencyARS),
 		})
+		booking.Status = domain.BookingStatusConfirmed
 
 		trip := createTestTrip(testDriverID, 2, 24)
 
@@ -64,9 +65,42 @@ func TestContactLinkService_GetContactLink(t *testing.T) {
 		require.NotNil(t, linkDTO)
 
 		assert.Equal(t, "+54 9 11 9876-5432", linkDTO.DriverPhone)
+		assert.Equal(t, "Carlos Gómez", linkDTO.DriverName)
+		assert.Len(t, linkDTO.PIN, 4)
 		assert.Contains(t, linkDTO.WhatsAppURL, "https://wa.me/5491198765432?text=")
 		assert.Contains(t, linkDTO.WhatsAppURL, "Reserva")
 		assert.Contains(t, linkDTO.WhatsAppURL, booking99ID.String())
+	})
+
+	t.Run("rechaza con ErrInvalidBookingStatus si la reserva aún está pendiente o cancelada", func(t *testing.T) {
+		for _, status := range []domain.BookingStatus{
+			domain.BookingStatusPendingPayment,
+			domain.BookingStatusCancelledByPassenger,
+			domain.BookingStatusExpired,
+		} {
+			tripRepo := new(MockTripRepository)
+			bookingRepo := new(MockBookingRepository)
+			userRepo := new(MockUserRepository)
+
+			booking, _ := domain.NewBooking(domain.BookingParams{
+				ID:          booking99ID,
+				TripID:      testTripID,
+				PassengerID: testPassengerID,
+				DriverID:    testDriverID,
+				SeatsBooked: 1,
+				Currency:    domain.CurrencyARS,
+				UnitPrice:   domain.MoneyFromCents(150000, domain.CurrencyARS),
+			})
+			booking.Status = status
+
+			bookingRepo.On("FindByID", ctx, booking99ID).Return(booking, nil)
+
+			service := services.NewContactLinkService(bookingRepo, tripRepo, userRepo)
+
+			linkDTO, err := service.GetContactLink(ctx, booking99ID, testPassengerID)
+			assert.ErrorIs(t, err, domain.ErrInvalidBookingStatus)
+			assert.Nil(t, linkDTO)
+		}
 	})
 
 	t.Run("rechaza con ErrUnauthorized si el solicitante no es el pasajero titular", func(t *testing.T) {
@@ -83,6 +117,7 @@ func TestContactLinkService_GetContactLink(t *testing.T) {
 			Currency:    domain.CurrencyARS,
 			UnitPrice:   domain.MoneyFromCents(150000, domain.CurrencyARS),
 		})
+		booking.Status = domain.BookingStatusConfirmed
 
 		bookingRepo.On("FindByID", ctx, booking99ID).Return(booking, nil)
 
@@ -121,6 +156,7 @@ func TestContactLinkService_GetContactLink(t *testing.T) {
 			Currency:    domain.CurrencyARS,
 			UnitPrice:   domain.MoneyFromCents(150000, domain.CurrencyARS),
 		})
+		booking.Status = domain.BookingStatusConfirmed
 		trip := createTestTrip(driverNoPhoneID, 2, 24)
 		driverWithoutPhone := &domain.User{
 			ID:        driverNoPhoneID,
@@ -154,6 +190,7 @@ func TestContactLinkService_GetContactLink(t *testing.T) {
 			Currency:    domain.CurrencyARS,
 			UnitPrice:   domain.MoneyFromCents(150000, domain.CurrencyARS),
 		})
+		booking.Status = domain.BookingStatusCompleted
 		trip := createTestTrip(driverBadPhoneID, 2, 24)
 		driverWithInvalidPhone := &domain.User{
 			ID:        driverBadPhoneID,

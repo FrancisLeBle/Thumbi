@@ -186,6 +186,33 @@ func (s *DisputeService) ListDisputes(ctx context.Context, limit, offset int) ([
 	return result, nil
 }
 
+// ListUserDisputes consulta de forma paginada las disputas en las que participa el usuario (denunciante, denunciado o conductor).
+func (s *DisputeService) ListUserDisputes(ctx context.Context, userID uuid.UUID, limit, offset int) ([]*ports.DisputeDTO, error) {
+	if userID == uuid.Nil {
+		return nil, domain.ErrUnauthorized
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	if offset < 0 {
+		offset = 0
+	}
+
+	disputes, err := s.disputeRepo.ListByUserID(ctx, userID, limit, offset)
+	if err != nil {
+		return nil, err
+	}
+
+	result := make([]*ports.DisputeDTO, 0, len(disputes))
+	for _, d := range disputes {
+		result = append(result, toDisputeDTO(d))
+	}
+	return result, nil
+}
+
 // ResolveDispute dictamina una resolución administrativa válida y delega la liquidación o reembolso a SettlementService.
 func (s *DisputeService) ResolveDispute(ctx context.Context, input ports.ResolveDisputeInput) (*ports.DisputeDTO, error) {
 	if input.DisputeID == uuid.Nil ||

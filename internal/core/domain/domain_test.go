@@ -52,15 +52,42 @@ func TestKYC_Max3Retries(t *testing.T) {
 }
 
 func TestVehicle_AsyncTransitions(t *testing.T) {
-	veh := domain.NewVehicle(domain.NewUUIDv7(), domain.NewUUIDv7(), "Toyota", "Corolla", 2022, "AB123CD", "Blanco", 4, "lic.jpg", "ced.jpg")
+	veh := domain.NewVehicle(domain.NewUUIDv7(), domain.NewUUIDv7(), "Toyota", "Corolla", 2022, "AB123CD", "Blanco", 4, "lic.jpg", "ced.jpg", "ins.jpg", false)
 
 	assert.Equal(t, domain.VehicleStatusPendingVerification, veh.Status, "RF-11: Debe iniciar en PENDING_VERIFICATION")
 	assert.False(t, veh.IsReadyForPublishing())
 
-	veh.Approve()
+	adminID := domain.NewUUIDv7()
+	veh.ApproveByAdmin(&adminID)
 	assert.Equal(t, domain.VehicleStatusApproved, veh.Status)
-	assert.True(t, veh.IsReadyForPublishing())
 	assert.NotNil(t, veh.VerifiedAt)
+	require.NotNil(t, veh.ReviewedBy)
+	assert.Equal(t, adminID, *veh.ReviewedBy)
+	assert.False(t, veh.IsReadyForPublishing(), "Un vehículo inactivo no puede publicar viajes aunque esté aprobado")
+
+	veh.IsActive = true
+	assert.True(t, veh.IsReadyForPublishing())
+
+	veh.RejectByAdmin(&adminID, "Seguro vencido")
+	assert.Equal(t, domain.VehicleStatusRejected, veh.Status)
+	assert.False(t, veh.IsActive)
+	assert.False(t, veh.IsReadyForPublishing())
+}
+
+func TestDomain_NormalizationHelpers(t *testing.T) {
+	docType, err := domain.NormalizeAndValidateDocumentType(" cédula ")
+	require.NoError(t, err)
+	assert.Equal(t, "CEDULA", docType)
+
+	_, err = domain.NormalizeAndValidateDocumentType("LICENCIA")
+	assert.ErrorIs(t, err, domain.ErrInvalidInput)
+
+	plate, err := domain.NormalizeAndValidatePlate("ab-123 cd")
+	require.NoError(t, err)
+	assert.Equal(t, "AB123CD", plate)
+
+	_, err = domain.NormalizeAndValidatePlate("INVALID!!")
+	assert.ErrorIs(t, err, domain.ErrInvalidVehicleData)
 }
 
 func TestUUIDv7_GenerationAndParsing(t *testing.T) {

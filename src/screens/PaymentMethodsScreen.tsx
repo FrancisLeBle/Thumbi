@@ -10,7 +10,6 @@ import {
   CheckCircle2,
   ChevronRight,
   ShieldCheck,
-  AlertCircle,
   Loader2,
 } from 'lucide-react';
 import { apiClient } from '../services/apiClient';
@@ -58,11 +57,11 @@ export const PaymentMethodsScreen: React.FC<PaymentMethodsScreenProps> = ({ onBa
   const [newCbu, setNewCbu] = useState<string>('');
   const [newBank, setNewBank] = useState<string>('Mercado Pago');
 
-  // Formulario nueva tarjeta
-  const [newCardNumber, setNewCardNumber] = useState<string>('');
+  // Formulario nueva tarjeta (solo referencia visual: último 4 dígitos y marca, sin PAN ni CVV)
+  const [newCardLastFour, setNewCardLastFour] = useState<string>('');
+  const [newCardBrand, setNewCardBrand] = useState<'VISA' | 'MASTERCARD' | 'AMEX'>('VISA');
   const [newCardHolder, setNewCardHolder] = useState<string>('');
   const [newCardExpiry, setNewCardExpiry] = useState<string>('');
-  const [newCardCvc, setNewCardCvc] = useState<string>('');
 
   // Toast feedback
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -130,14 +129,16 @@ export const PaymentMethodsScreen: React.FC<PaymentMethodsScreenProps> = ({ onBa
 
   const handleAddCardSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newCardNumber.trim() || isSaving) return;
+    const digits = newCardLastFour.replace(/\D/g, '');
+    if (digits.length !== 4 || isSaving) return;
 
     setIsSaving(true);
     try {
       const res = await apiClient.post<{ card?: SavedCard; savedCards?: SavedCard[] }>(
         '/v1/payment-methods/card',
         {
-          card_number: newCardNumber,
+          last_four: digits,
+          brand: newCardBrand,
           holder: newCardHolder,
           expiry: newCardExpiry || '12/28',
         }
@@ -150,13 +151,13 @@ export const PaymentMethodsScreen: React.FC<PaymentMethodsScreenProps> = ({ onBa
       }
 
       setIsAddCardOpen(false);
-      setNewCardNumber('');
+      setNewCardLastFour('');
+      setNewCardBrand('VISA');
       setNewCardHolder('');
       setNewCardExpiry('');
-      setNewCardCvc('');
-      showToast('Tarjeta de pago registrada con éxito');
+      showToast('Referencia de tarjeta guardada con éxito');
     } catch {
-      showToast('No se pudo registrar la tarjeta. Inténtalo nuevamente.');
+      showToast('No se pudo registrar la referencia de tarjeta. Inténtalo nuevamente.');
     } finally {
       setIsSaving(false);
     }
@@ -361,10 +362,10 @@ export const PaymentMethodsScreen: React.FC<PaymentMethodsScreenProps> = ({ onBa
         <section id="security-banner" className="pt-2 flex flex-col items-center justify-center text-center px-2 space-y-2">
           <div className="inline-flex items-center justify-center space-x-2 text-[12.5px] font-medium text-[#475569] bg-white py-2 px-4 rounded-full border border-slate-200/80 shadow-xs">
             <Lock className="w-3.5 h-3.5 text-[#00A896] stroke-[2.5]" />
-            <span>Tus transacciones están protegidas con cifrado bancario</span>
+            <span>Pagos procesados de forma segura con Mercado Pago</span>
           </div>
           <p className="text-[11px] text-[#6B7280] max-w-xs leading-relaxed">
-            Thumbi no almacena los datos sensibles de tus tarjetas. Toda operación se gestiona mediante pasarelas auditadas con protocolo PCI-DSS.
+            Thumbi nunca solicita ni almacena el número completo o código CVV de tu tarjeta. Todo cobro se realiza directamente mediante Mercado Pago Checkout Pro.
           </p>
         </section>
       </main>
@@ -479,28 +480,46 @@ export const PaymentMethodsScreen: React.FC<PaymentMethodsScreenProps> = ({ onBa
             </div>
 
             <form onSubmit={handleAddCardSubmit} className="space-y-3.5 mt-4">
-              <div>
-                <label className="block text-xs font-semibold text-gray-700 mb-1">
-                  Número de tarjeta
-                </label>
-                <input
-                  type="text"
-                  required
-                  maxLength={19}
-                  value={newCardNumber}
-                  onChange={(e) => {
-                    const val = e.target.value.replace(/\D/g, '').substring(0, 16);
-                    const formatted = val.match(/.{1,4}/g)?.join(' ') || val;
-                    setNewCardNumber(formatted);
-                  }}
-                  placeholder="4500 0000 0000 0000"
-                  className="w-full px-3 py-2 text-sm font-mono border border-gray-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-[#00A896]/30 focus:border-[#00A896]"
-                />
+              <div className="p-3 bg-[#E6F7F5] border border-[#BCEEE6] rounded-xl text-[11px] text-[#028090] leading-relaxed">
+                Por tu seguridad, solo guardamos la marca y los últimos 4 dígitos como recordatorio. Los datos reales se ingresan en Mercado Pago al pagar tu viaje.
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-gray-700 mb-1">
+                    Marca
+                  </label>
+                  <select
+                    value={newCardBrand}
+                    onChange={(e) => setNewCardBrand(e.target.value as 'VISA' | 'MASTERCARD' | 'AMEX')}
+                    className="w-full px-3 py-2 text-sm border border-gray-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-[#00A896]/30 focus:border-[#00A896] bg-white"
+                  >
+                    <option value="VISA">Visa</option>
+                    <option value="MASTERCARD">Mastercard</option>
+                    <option value="AMEX">American Express</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-gray-700 mb-1">
+                    Últimos 4 dígitos
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    minLength={4}
+                    maxLength={4}
+                    value={newCardLastFour}
+                    onChange={(e) => setNewCardLastFour(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                    placeholder="4582"
+                    className="w-full px-3 py-2 text-sm font-mono border border-gray-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-[#00A896]/30 focus:border-[#00A896]"
+                  />
+                </div>
               </div>
 
               <div>
                 <label className="block text-xs font-semibold text-gray-700 mb-1">
-                  Nombre y Apellido (como figura en la tarjeta)
+                  Nombre y Apellido (titular)
                 </label>
                 <input
                   type="text"
@@ -512,41 +531,25 @@ export const PaymentMethodsScreen: React.FC<PaymentMethodsScreenProps> = ({ onBa
                 />
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-semibold text-gray-700 mb-1">
-                    Vencimiento (MM/AA)
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    maxLength={5}
-                    value={newCardExpiry}
-                    onChange={(e) => {
-                      let val = e.target.value.replace(/\D/g, '').substring(0, 4);
-                      if (val.length >= 3) {
-                        val = `${val.slice(0, 2)}/${val.slice(2)}`;
-                      }
-                      setNewCardExpiry(val);
-                    }}
-                    placeholder="09/27"
-                    className="w-full px-3 py-2 text-sm font-mono border border-gray-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-[#00A896]/30 focus:border-[#00A896]"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-gray-700 mb-1">
-                    Cód. Seguridad (CVV)
-                  </label>
-                  <input
-                    type="password"
-                    required
-                    maxLength={4}
-                    value={newCardCvc}
-                    onChange={(e) => setNewCardCvc(e.target.value.replace(/\D/g, ''))}
-                    placeholder="123"
-                    className="w-full px-3 py-2 text-sm font-mono border border-gray-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-[#00A896]/30 focus:border-[#00A896]"
-                  />
-                </div>
+              <div>
+                <label className="block text-xs font-semibold text-gray-700 mb-1">
+                  Vencimiento (MM/AA)
+                </label>
+                <input
+                  type="text"
+                  required
+                  maxLength={5}
+                  value={newCardExpiry}
+                  onChange={(e) => {
+                    let val = e.target.value.replace(/\D/g, '').substring(0, 4);
+                    if (val.length >= 3) {
+                      val = `${val.slice(0, 2)}/${val.slice(2)}`;
+                    }
+                    setNewCardExpiry(val);
+                  }}
+                  placeholder="09/27"
+                  className="w-full px-3 py-2 text-sm font-mono border border-gray-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-[#00A896]/30 focus:border-[#00A896]"
+                />
               </div>
 
               <div className="pt-2 flex items-center space-x-2.5">
@@ -559,9 +562,10 @@ export const PaymentMethodsScreen: React.FC<PaymentMethodsScreenProps> = ({ onBa
                 </button>
                 <button
                   type="submit"
-                  className="w-1/2 py-2.5 text-xs font-semibold text-white bg-[#00A896] hover:bg-[#028090] rounded-xl shadow-sm transition cursor-pointer"
+                  disabled={isSaving || newCardLastFour.length !== 4}
+                  className="w-1/2 py-2.5 text-xs font-semibold text-white bg-[#00A896] hover:bg-[#028090] rounded-xl shadow-sm transition cursor-pointer disabled:opacity-60"
                 >
-                  Guardar Tarjeta
+                  {isSaving ? 'Guardando...' : 'Guardar Referencia'}
                 </button>
               </div>
             </form>

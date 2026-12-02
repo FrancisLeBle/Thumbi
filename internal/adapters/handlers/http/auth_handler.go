@@ -15,13 +15,19 @@ import (
 // AuthService define el contrato mínimo de autenticación requerido por AuthHandler (SOLID · ISP).
 type AuthService interface {
 	LoginWithSocial(ctx context.Context, input ports.SocialAuthInput) (*ports.AuthResult, error)
+	RegisterWithEmail(ctx context.Context, input ports.EmailRegisterInput) (*ports.AuthResult, error)
+	LoginWithEmail(ctx context.Context, input ports.EmailLoginInput) (*ports.AuthResult, error)
+	VerifyEmail(ctx context.Context, input ports.VerifyEmailInput) (*ports.UserDTO, error)
+	ResendVerificationEmail(ctx context.Context, input ports.ResendVerificationInput) error
+	ForgotPassword(ctx context.Context, input ports.ForgotPasswordInput) error
+	ResetPassword(ctx context.Context, input ports.ResetPasswordInput) error
+	ChangePassword(ctx context.Context, input ports.ChangePasswordInput) error
 	RefreshSession(ctx context.Context, currentToken string, userAgent, clientIP string) (*ports.AuthResult, error)
 	InvalidateSessionByToken(ctx context.Context, token string) error
 	GetCurrentUser(ctx context.Context, userID uuid.UUID) (*ports.UserDTO, error)
 }
 
-// AuthHandler gestiona los endpoints HTTP de autenticación y perfil vigente,
-// dependiendo exclusivamente de su interfaz mínima AuthService (SOLID · DIP/ISP).
+// AuthHandler gestiona los endpoints HTTP de autenticación dual y perfil vigente.
 type AuthHandler struct {
 	authService AuthService
 }
@@ -38,6 +44,38 @@ type SocialLoginRequest struct {
 	IDToken  string              `json:"id_token" binding:"required"`
 }
 
+type EmailRegisterRequest struct {
+	Email     string          `json:"email" binding:"required"`
+	Password  string          `json:"password" binding:"required"`
+	FirstName string          `json:"first_name" binding:"required"`
+	LastName  string          `json:"last_name" binding:"required"`
+	Phone     string          `json:"phone"`
+	Role      domain.UserRole `json:"role"`
+}
+
+type EmailLoginRequest struct {
+	Email    string `json:"email" binding:"required"`
+	Password string `json:"password" binding:"required"`
+}
+
+type VerifyEmailRequest struct {
+	Token string `json:"token" binding:"required"`
+}
+
+type ForgotPasswordRequest struct {
+	Email string `json:"email" binding:"required"`
+}
+
+type ResetPasswordRequest struct {
+	Token       string `json:"token" binding:"required"`
+	NewPassword string `json:"new_password" binding:"required"`
+}
+
+type ChangePasswordRequest struct {
+	CurrentPassword string `json:"current_password"`
+	NewPassword     string `json:"new_password" binding:"required"`
+}
+
 type RefreshTokenRequest struct {
 	Token string `json:"token"`
 }
@@ -45,6 +83,7 @@ type RefreshTokenRequest struct {
 type AuthUserResponse struct {
 	ID             uuid.UUID           `json:"id"`
 	Email          string              `json:"email"`
+	EmailVerified  bool                `json:"email_verified"`
 	FirstName      string              `json:"first_name"`
 	LastName       string              `json:"last_name"`
 	Phone          string              `json:"phone,omitempty"`
@@ -60,12 +99,13 @@ type AuthUserResponse struct {
 }
 
 type SocialLoginResponse struct {
-	Message     string            `json:"message"`
-	AccessToken string            `json:"access_token"`
-	TokenType   string            `json:"token_type"`
-	ExpiresIn   int64             `json:"expires_in"`
-	IsNewUser   bool              `json:"is_new_user"`
-	User        *AuthUserResponse `json:"user"`
+	Message               string            `json:"message"`
+	AccessToken           string            `json:"access_token"`
+	TokenType             string            `json:"token_type"`
+	ExpiresIn             int64             `json:"expires_in"`
+	IsNewUser             bool              `json:"is_new_user"`
+	VerificationEmailSent bool              `json:"verification_email_sent,omitempty"`
+	User                  *AuthUserResponse `json:"user"`
 }
 
 type RefreshSessionResponse struct {
@@ -86,6 +126,11 @@ type AuthMeResponse struct {
 	Capabilities AuthCapabilitiesResponse `json:"capabilities"`
 }
 
+type AuthMessageResponse struct {
+	Message string            `json:"message"`
+	User    *AuthUserResponse `json:"user,omitempty"`
+}
+
 type LogoutResponse struct {
 	Message string `json:"message"`
 }
@@ -97,6 +142,7 @@ func toAuthUserResponse(user *ports.UserDTO) *AuthUserResponse {
 	return &AuthUserResponse{
 		ID:             user.ID,
 		Email:          user.Email,
+		EmailVerified:  user.EmailVerified,
 		FirstName:      user.FirstName,
 		LastName:       user.LastName,
 		Phone:          user.Phone,
@@ -112,7 +158,7 @@ func toAuthUserResponse(user *ports.UserDTO) *AuthUserResponse {
 	}
 }
 
-// SocialLogin maneja la autenticación social con Google y Apple (RF-01, RF-02, RF-03, RF-04)
+// SocialLogin maneja la autenticación social con Google y Apple
 // POST /v1/auth/social-login
 func (h *AuthHandler) SocialLogin(c *gin.Context) {
 	var req SocialLoginRequest
@@ -121,7 +167,7 @@ func (h *AuthHandler) SocialLogin(c *gin.Context) {
 		return
 	}
 
-	if !req.Provider.IsValid() {
+	if !req.Provider.IsValid() || req.Provider == domain.ProviderEmail {
 		RespondBadRequest(c, "proveedor de autenticación inválido", "INVALID_PROVIDER")
 		return
 	}
@@ -146,9 +192,190 @@ func (h *AuthHandler) SocialLogin(c *gin.Context) {
 		Message:     "autenticación exitosa",
 		AccessToken: result.AccessToken,
 		TokenType:   "Bearer",
-		ExpiresIn:   result.ExpiresIn, // 1200 segundos = 20 minutos
+		ExpiresIn:   result.ExpiresIn,
 		IsNewUser:   result.IsNewUser,
 		User:        toAuthUserResponse(result.User),
+	})
+}
+
+// Register registra un nuevo usuario con correo electrónico y contraseña
+// POST /v1/auth/register
+func (h *AuthHandler) Register(c *gin.Context) {
+	var req EmailRegisterRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		RespondBadRequest(c, "parámetros inválidos para el registro", "INVALID_REQUEST_PARAMETERS")
+		return
+	}
+
+	result, err := h.authService.RegisterWithEmail(c.Request.Context(), ports.EmailRegisterInput{
+		Email:     req.Email,
+		Password:  req.Password,
+		FirstName: req.FirstName,
+		LastName:  req.LastName,
+		Phone:     req.Phone,
+		Role:      req.Role,
+		UserAgent: c.Request.UserAgent(),
+		ClientIP:  c.ClientIP(),
+	})
+	if err != nil {
+		respondError(c, err)
+		return
+	}
+
+	c.JSON(http.StatusCreated, SocialLoginResponse{
+		Message:               "cuenta registrada exitosamente; revisá tu correo para verificarla",
+		AccessToken:           result.AccessToken,
+		TokenType:             "Bearer",
+		ExpiresIn:             result.ExpiresIn,
+		IsNewUser:             result.IsNewUser,
+		VerificationEmailSent: result.VerificationEmailSent,
+		User:                  toAuthUserResponse(result.User),
+	})
+}
+
+// Login autentica a un usuario registrado con correo electrónico y contraseña
+// POST /v1/auth/login
+func (h *AuthHandler) Login(c *gin.Context) {
+	var req EmailLoginRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		RespondBadRequest(c, "ingresá tu correo electrónico y contraseña", "INVALID_REQUEST_PARAMETERS")
+		return
+	}
+
+	result, err := h.authService.LoginWithEmail(c.Request.Context(), ports.EmailLoginInput{
+		Email:     req.Email,
+		Password:  req.Password,
+		UserAgent: c.Request.UserAgent(),
+		ClientIP:  c.ClientIP(),
+	})
+	if err != nil {
+		respondError(c, err)
+		return
+	}
+
+	c.JSON(http.StatusOK, SocialLoginResponse{
+		Message:     "autenticación exitosa",
+		AccessToken: result.AccessToken,
+		TokenType:   "Bearer",
+		ExpiresIn:   result.ExpiresIn,
+		IsNewUser:   false,
+		User:        toAuthUserResponse(result.User),
+	})
+}
+
+// VerifyEmail confirma la verificación de correo electrónico mediante token de un solo uso
+// POST /v1/auth/verify-email
+func (h *AuthHandler) VerifyEmail(c *gin.Context) {
+	var req VerifyEmailRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		RespondBadRequest(c, "el código de verificación es obligatorio", "INVALID_REQUEST_PARAMETERS")
+		return
+	}
+
+	user, err := h.authService.VerifyEmail(c.Request.Context(), ports.VerifyEmailInput{
+		Token: req.Token,
+	})
+	if err != nil {
+		respondError(c, err)
+		return
+	}
+
+	c.JSON(http.StatusOK, AuthMessageResponse{
+		Message: "correo electrónico verificado exitosamente",
+		User:    toAuthUserResponse(user),
+	})
+}
+
+// ResendVerification reenvía el correo de verificación al usuario autenticado
+// POST /v1/auth/resend-verification
+func (h *AuthHandler) ResendVerification(c *gin.Context) {
+	userID, exists := middleware.GetUserID(c)
+	if !exists {
+		RespondUnauthorized(c, "no autenticado", "UNAUTHORIZED")
+		return
+	}
+
+	if err := h.authService.ResendVerificationEmail(c.Request.Context(), ports.ResendVerificationInput{
+		UserID: userID,
+	}); err != nil {
+		respondError(c, err)
+		return
+	}
+
+	c.JSON(http.StatusOK, AuthMessageResponse{
+		Message: "si tu correo aún no estaba verificado, enviamos un nuevo enlace de confirmación",
+	})
+}
+
+// ForgotPassword inicia el restablecimiento de contraseña sin revelar si el correo existe
+// POST /v1/auth/forgot-password
+func (h *AuthHandler) ForgotPassword(c *gin.Context) {
+	var req ForgotPasswordRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		RespondBadRequest(c, "ingresá un correo electrónico válido", "INVALID_REQUEST_PARAMETERS")
+		return
+	}
+
+	if err := h.authService.ForgotPassword(c.Request.Context(), ports.ForgotPasswordInput{
+		Email: req.Email,
+	}); err != nil {
+		respondError(c, err)
+		return
+	}
+
+	c.JSON(http.StatusOK, AuthMessageResponse{
+		Message: "si el correo existe en Thumbi, enviamos instrucciones para restablecer tu contraseña",
+	})
+}
+
+// ResetPassword aplica una nueva contraseña utilizando un token de un solo uso
+// POST /v1/auth/reset-password
+func (h *AuthHandler) ResetPassword(c *gin.Context) {
+	var req ResetPasswordRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		RespondBadRequest(c, "token y nueva contraseña válidos son obligatorios", "INVALID_REQUEST_PARAMETERS")
+		return
+	}
+
+	if err := h.authService.ResetPassword(c.Request.Context(), ports.ResetPasswordInput{
+		Token:       req.Token,
+		NewPassword: req.NewPassword,
+	}); err != nil {
+		respondError(c, err)
+		return
+	}
+
+	c.JSON(http.StatusOK, AuthMessageResponse{
+		Message: "contraseña restablecida exitosamente; ya podés iniciar sesión",
+	})
+}
+
+// ChangePassword permite al usuario autenticado actualizar su contraseña
+// POST /v1/auth/change-password
+func (h *AuthHandler) ChangePassword(c *gin.Context) {
+	userID, exists := middleware.GetUserID(c)
+	if !exists {
+		RespondUnauthorized(c, "no autenticado", "UNAUTHORIZED")
+		return
+	}
+
+	var req ChangePasswordRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		RespondBadRequest(c, "la nueva contraseña es obligatoria", "INVALID_REQUEST_PARAMETERS")
+		return
+	}
+
+	if err := h.authService.ChangePassword(c.Request.Context(), ports.ChangePasswordInput{
+		UserID:          userID,
+		CurrentPassword: req.CurrentPassword,
+		NewPassword:     req.NewPassword,
+	}); err != nil {
+		respondError(c, err)
+		return
+	}
+
+	c.JSON(http.StatusOK, AuthMessageResponse{
+		Message: "contraseña actualizada exitosamente",
 	})
 }
 
@@ -160,7 +387,6 @@ func (h *AuthHandler) Refresh(c *gin.Context) {
 
 	currentToken := req.Token
 	if currentToken == "" {
-		// Intentar obtener del header Authorization
 		authHeader := c.GetHeader("Authorization")
 		parts := strings.SplitN(authHeader, " ", 2)
 		if len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") {
@@ -206,8 +432,8 @@ func (h *AuthHandler) Me(c *gin.Context) {
 	c.JSON(http.StatusOK, AuthMeResponse{
 		User: toAuthUserResponse(user),
 		Capabilities: AuthCapabilitiesResponse{
-			CanBookRides:    user.CanBookRides,    // Siempre true (RF-13)
-			CanPublishRides: user.CanPublishRides, // Solo con rol DRIVER y KYC aprobado
+			CanBookRides:    user.CanBookRides,
+			CanPublishRides: user.CanPublishRides,
 		},
 	})
 }

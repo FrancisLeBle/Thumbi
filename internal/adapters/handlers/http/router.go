@@ -22,14 +22,16 @@ type RouterConfig struct {
 	TripHandler           *TripHandler
 	BookingHandler        *BookingHandler
 	ReviewHandler         *ReviewHandler
-	DisputeHandler        *DisputeHandler
-	PricingHandler        *PricingHandler
-	HealthHandler         *HealthHandler
+	DisputeHandler      *DisputeHandler
+	PricingHandler      *PricingHandler
+	UserSettingsHandler *UserSettingsHandler
+	HealthHandler       *HealthHandler
 	AuthMiddleware        gin.HandlerFunc
 	WebhookAuthMiddleware gin.HandlerFunc
-	RateLimiter           ports.RateLimiter
-	WebhookSecret         string
-	AllowedOrigins        []string
+	RateLimiter              ports.RateLimiter
+	WebhookSecret            string
+	MercadoPagoWebhookSecret string
+	AllowedOrigins           []string
 }
 
 // Validate verifica que todos los handlers y middlewares requeridos estén configurados.
@@ -106,6 +108,13 @@ func SetupRouter(cfg RouterConfig) (*gin.Engine, error) {
 	if webhookAuth == nil {
 		webhookAuth = middleware.WebhookAuthMiddleware(cfg.WebhookSecret)
 	}
+	paymentWebhookAuth := cfg.WebhookAuthMiddleware
+	if paymentWebhookAuth == nil {
+		paymentWebhookAuth = middleware.WebhookAuthMiddlewareWithOptions(middleware.WebhookAuthOptions{
+			Secret:       cfg.WebhookSecret,
+			ExtraSecrets: []string{cfg.MercadoPagoWebhookSecret},
+		})
+	}
 
 	// Registrar todas las rutas incondicionalmente bajo el prefijo canónico /v1
 	v1 := r.Group(CanonicalAPIPrefix)
@@ -114,6 +123,11 @@ func SetupRouter(cfg RouterConfig) (*gin.Engine, error) {
 		auth := v1.Group("/auth")
 		{
 			auth.POST("/social-login", middleware.RateLimitByIP(cfg.RateLimiter, 10, time.Minute, "login"), cfg.AuthHandler.SocialLogin)
+			auth.POST("/register", middleware.RateLimitByIP(cfg.RateLimiter, 5, time.Minute, "register"), cfg.AuthHandler.Register)
+			auth.POST("/login", middleware.RateLimitByIP(cfg.RateLimiter, 10, time.Minute, "login_email"), cfg.AuthHandler.Login)
+			auth.POST("/verify-email", middleware.RateLimitByIP(cfg.RateLimiter, 10, time.Minute, "verify_email"), cfg.AuthHandler.VerifyEmail)
+			auth.POST("/forgot-password", middleware.RateLimitByIP(cfg.RateLimiter, 5, time.Minute, "forgot_password"), cfg.AuthHandler.ForgotPassword)
+			auth.POST("/reset-password", middleware.RateLimitByIP(cfg.RateLimiter, 5, time.Minute, "reset_password"), cfg.AuthHandler.ResetPassword)
 			auth.POST("/refresh", middleware.RateLimitByIP(cfg.RateLimiter, 20, time.Minute, "refresh"), cfg.AuthHandler.Refresh)
 			auth.POST("/logout", cfg.AuthHandler.Logout)
 
@@ -122,6 +136,8 @@ func SetupRouter(cfg RouterConfig) (*gin.Engine, error) {
 			authProtected.Use(cfg.AuthMiddleware)
 			{
 				authProtected.GET("/me", cfg.AuthHandler.Me)
+				authProtected.POST("/resend-verification", middleware.RateLimitByUser(cfg.RateLimiter, 3, time.Minute, "resend_verification"), cfg.AuthHandler.ResendVerification)
+				authProtected.POST("/change-password", middleware.RateLimitByUser(cfg.RateLimiter, 5, time.Minute, "change_password"), cfg.AuthHandler.ChangePassword)
 			}
 		}
 
@@ -139,32 +155,47 @@ func SetupRouter(cfg RouterConfig) (*gin.Engine, error) {
 		{
 			vehicles.POST("/register", cfg.VehicleHandler.Register)
 			vehicles.GET("/status", cfg.VehicleHandler.Status)
+			vehicles.POST("/:id/active", cfg.VehicleHandler.SetActive)
 		}
 
 		// Webhook / Callback para resoluciones asíncronas de trámite vehicular
 		v1.POST("/vehicles/:id/resolution", webhookAuth, cfg.VehicleHandler.ProcessResolution)
 
-		// Rutas del Módulo 2: Core Match, Publicación y Búsqueda de Viajes
-		trips := v1.Group("/trips")
+		// Rutas administrativas de revisión manual piloto KYC y vehículos ($0 costo)
+		adminKYC := v1.Group("/admin/kyc")
+		adminKYC.Use(cfg.AuthMiddleware, middleware.RequireRole(domain.RoleAdmin))
 		{
-			// Búsqueda geoespacial y detalle (públicas; búsqueda protegida por rate limit por IP: 30 req/min)
-			trips.GET("/search", middleware.RateLimitByIP(cfg.RateLimiter, 30, time.Minute, "search"), cfg.TripHandler.SearchTrips)
-			trips.GET("/:id", cfg.TripHandler.GetTripByID)
+			adminKYC.GET("/pending", cfg.KYCHandler.ListPending)
+			adminKYC.POST("/:id/resolve", cfg.KYCHandler.Resolve)
+		}
 
-			// Publicación, finalización y cancelación de viajes (requieren sesión activa de conductor autenticado)
-			tripsProtected := trips.Group("")
-			tripsProtected.Use(cfg.AuthMiddleware)
-			{
-				tripsProtected.POST("", cfg.TripHandler.CreateTrip)
-				tripsProtected.POST("/:id/complete", cfg.TripHandler.CompleteTrip)
-				tripsProtected.DELETE("/:id", cfg.TripHandler.CancelTrip)
-			}
+		adminVehicles := v1.Group("/admin/vehicles")
+		adminVehicles.Use(cfg.AuthMiddleware, middleware.RequireRole(domain.RoleAdmin))
+		{
+			adminVehicles.GET("/pending", cfg.VehicleHandler.ListPending)
+			adminVehicles.POST("/:id/resolve", cfg.VehicleHandler.Resolve)
+		}
+
+		// Rutas del Módulo 2: Core Match, Publicación y Búsqueda de Viajes (requieren sesión activa)
+		trips := v1.Group("/trips")
+		tripsProtected := trips.Group("")
+		tripsProtected.Use(cfg.AuthMiddleware)
+		{
+			// Búsqueda geoespacial, viajes propios y detalle (autenticados; búsqueda protegida por rate limit por IP: 30 req/min)
+			tripsProtected.GET("/search", middleware.RateLimitByIP(cfg.RateLimiter, 30, time.Minute, "search"), cfg.TripHandler.SearchTrips)
+			tripsProtected.GET("/my-trips", cfg.TripHandler.MyTrips)
+			tripsProtected.GET("/:id", cfg.TripHandler.GetTripByID)
+
+			// Publicación, finalización y cancelación de viajes
+			tripsProtected.POST("", cfg.TripHandler.CreateTrip)
+			tripsProtected.POST("/:id/complete", cfg.TripHandler.CompleteTrip)
+			tripsProtected.DELETE("/:id", cfg.TripHandler.CancelTrip)
 		}
 
 		// Rutas del Módulo 3: Reservas, Gestión de Asientos y Pagos en Escrow
-		// Webhooks firmados para confirmación autoritativa de pagos de la pasarela (HMAC-SHA256)
-		v1.POST("/payments/webhook", webhookAuth, cfg.BookingHandler.ProcessPaymentWebhook)
-		v1.POST("/bookings/payment-webhook", webhookAuth, cfg.BookingHandler.ProcessPaymentWebhook)
+		// Webhooks firmados para confirmación autoritativa de pagos de la pasarela (HMAC-SHA256 / Mercado Pago x-signature)
+		v1.POST("/payments/webhook", paymentWebhookAuth, cfg.BookingHandler.ProcessPaymentWebhook)
+		v1.POST("/bookings/payment-webhook", paymentWebhookAuth, cfg.BookingHandler.ProcessPaymentWebhook)
 
 		bookings := v1.Group("/bookings")
 		bookings.Use(cfg.AuthMiddleware)
@@ -194,7 +225,26 @@ func SetupRouter(cfg RouterConfig) (*gin.Engine, error) {
 			disputesProtected.POST("", cfg.DisputeHandler.OpenDispute)
 			disputesProtected.GET("/:id", cfg.DisputeHandler.GetDisputeByID)
 			disputesProtected.POST("/:id/resolve", middleware.RequireRole(domain.RoleAdmin), cfg.DisputeHandler.ResolveDispute)
-			disputesProtected.GET("", middleware.RequireRole(domain.RoleAdmin), cfg.DisputeHandler.ListDisputes)
+			disputesProtected.GET("", cfg.DisputeHandler.ListDisputes)
+		}
+
+		// Rutas de Notificaciones In-App, Preferencias y Privacidad ($0 costo)
+		if cfg.UserSettingsHandler != nil {
+			usersMe := v1.Group("/users/me")
+			usersMe.Use(cfg.AuthMiddleware)
+			{
+				usersMe.GET("/notification-preferences", cfg.UserSettingsHandler.GetNotificationPreferences)
+				usersMe.PUT("/notification-preferences", cfg.UserSettingsHandler.UpdateNotificationPreferences)
+				usersMe.GET("/privacy-settings", cfg.UserSettingsHandler.GetPrivacySettings)
+				usersMe.PUT("/privacy-settings", cfg.UserSettingsHandler.UpdatePrivacySettings)
+			}
+
+			notificationsProtected := v1.Group("/notifications")
+			notificationsProtected.Use(cfg.AuthMiddleware)
+			{
+				notificationsProtected.GET("", cfg.UserSettingsHandler.ListNotifications)
+				notificationsProtected.POST("/:id/read", cfg.UserSettingsHandler.MarkNotificationRead)
+			}
 		}
 
 		// Rutas de Monetización Transparente y Parametrización Administrativa

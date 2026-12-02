@@ -184,3 +184,40 @@ jobs:
           tags: thumbi-api:latest,thumbi-api:${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  # 4. Job de Validación del Frontend (TypeScript strict check, lint y build Vite sin secretos)
+  frontend:
+    name: Frontend Typecheck & Build
+    needs: [secret-scan]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Source Code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install Dependencies
+        run: npm ci
+
+      - name: TypeScript & Lint Check
+        run: |
+          npx tsc --noEmit
+          npm run lint
+
+      - name: Build Production Bundle
+        env:
+          VITE_API_BASE_URL: https://api.thumbi.app
+        run: npm run build
+
+      - name: Audit Client Bundle for Leaked Secrets
+        run: |
+          if grep -rnE "WEBHOOK_SECRET|DATABASE_URL|POSTGRES_PASSWORD|MERCADOPAGO_ACCESS_TOKEN|MERCADOPAGO_WEBHOOK_SECRET|BEGIN [A-Z ]*PRIVATE KEY" dist/; then
+            echo "ERROR: Private backend secret pattern found in dist/ bundle!"
+            exit 1
+          fi
+          echo "OK: Client dist/ bundle contains zero backend secrets."
+

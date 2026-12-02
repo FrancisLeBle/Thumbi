@@ -30,15 +30,16 @@ func (r *kycRepository) Create(ctx context.Context, kyc *domain.KYCVerification)
 			id, user_id, document_type, document_number,
 			front_image_url, back_image_url, selfie_3d_url,
 			liveness_score, retry_count, status, rejection_reason,
-			created_at, updated_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+			reviewed_by, reviewed_at, created_at, updated_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
 	`
 	var rejectionReason sql.NullString
 	if kyc.RejectionReason != "" {
 		rejectionReason = sql.NullString{String: kyc.RejectionReason, Valid: true}
 	}
 
-	_, err := r.db.Exec(ctx, query,
+	exec := executor(ctx, r.db)
+	_, err := exec.Exec(ctx, query,
 		kyc.ID,
 		kyc.UserID,
 		kyc.DocumentType,
@@ -50,6 +51,8 @@ func (r *kycRepository) Create(ctx context.Context, kyc *domain.KYCVerification)
 		kyc.RetryCount,
 		kyc.Status.String(),
 		rejectionReason,
+		kyc.ReviewedBy,
+		kyc.ReviewedAt,
 		kyc.CreatedAt,
 		kyc.UpdatedAt,
 	)
@@ -61,17 +64,18 @@ func (r *kycRepository) Create(ctx context.Context, kyc *domain.KYCVerification)
 
 func (r *kycRepository) GetByID(ctx context.Context, id uuid.UUID) (*domain.KYCVerification, error) {
 	if id == uuid.Nil {
-		return nil, domain.ErrUserNotFound
+		return nil, domain.ErrKYCNotFound
 	}
 	query := `
 		SELECT id, user_id, document_type, document_number,
 		       front_image_url, back_image_url, selfie_3d_url,
 		       liveness_score, retry_count, status, rejection_reason,
-		       created_at, updated_at
+		       reviewed_by, reviewed_at, created_at, updated_at
 		FROM kyc_verifications
 		WHERE id = $1
 	`
-	return r.scanKYC(r.db.QueryRow(ctx, query, id))
+	exec := executor(ctx, r.db)
+	return r.scanKYC(exec.QueryRow(ctx, query, id))
 }
 
 func (r *kycRepository) GetLatestByUserID(ctx context.Context, userID uuid.UUID) (*domain.KYCVerification, error) {
@@ -82,13 +86,52 @@ func (r *kycRepository) GetLatestByUserID(ctx context.Context, userID uuid.UUID)
 		SELECT id, user_id, document_type, document_number,
 		       front_image_url, back_image_url, selfie_3d_url,
 		       liveness_score, retry_count, status, rejection_reason,
-		       created_at, updated_at
+		       reviewed_by, reviewed_at, created_at, updated_at
 		FROM kyc_verifications
 		WHERE user_id = $1
 		ORDER BY created_at DESC
 		LIMIT 1
 	`
-	return r.scanKYC(r.db.QueryRow(ctx, query, userID))
+	exec := executor(ctx, r.db)
+	return r.scanKYC(exec.QueryRow(ctx, query, userID))
+}
+
+func (r *kycRepository) ListPending(ctx context.Context, limit, offset int) ([]*domain.KYCVerification, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	query := `
+		SELECT id, user_id, document_type, document_number,
+		       front_image_url, back_image_url, selfie_3d_url,
+		       liveness_score, retry_count, status, rejection_reason,
+		       reviewed_by, reviewed_at, created_at, updated_at
+		FROM kyc_verifications
+		WHERE status IN ('PENDING_VERIFICATION', 'PENDING_MANUAL_REVIEW')
+		ORDER BY created_at ASC
+		LIMIT $1 OFFSET $2
+	`
+	exec := executor(ctx, r.db)
+	rows, err := exec.Query(ctx, query, limit, offset)
+	if err != nil {
+		return nil, fmt.Errorf("error listing pending kyc verifications: %w", err)
+	}
+	defer rows.Close()
+
+	results := make([]*domain.KYCVerification, 0)
+	for rows.Next() {
+		item, err := r.scanKYC(rows)
+		if err != nil {
+			return nil, err
+		}
+		results = append(results, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("error iterating pending kyc rows: %w", err)
+	}
+	return results, nil
 }
 
 func (r *kycRepository) Update(ctx context.Context, kyc *domain.KYCVerification) error {
@@ -97,11 +140,18 @@ func (r *kycRepository) Update(ctx context.Context, kyc *domain.KYCVerification)
 	}
 	query := `
 		UPDATE kyc_verifications
-		SET liveness_score = $2,
-		    retry_count = $3,
-		    status = $4,
-		    rejection_reason = $5,
-		    updated_at = $6
+		SET document_type = $2,
+		    document_number = $3,
+		    front_image_url = $4,
+		    back_image_url = $5,
+		    selfie_3d_url = $6,
+		    liveness_score = $7,
+		    retry_count = $8,
+		    status = $9,
+		    rejection_reason = $10,
+		    reviewed_by = $11,
+		    reviewed_at = $12,
+		    updated_at = $13
 		WHERE id = $1
 	`
 	var rejectionReason sql.NullString
@@ -109,19 +159,27 @@ func (r *kycRepository) Update(ctx context.Context, kyc *domain.KYCVerification)
 		rejectionReason = sql.NullString{String: kyc.RejectionReason, Valid: true}
 	}
 
-	tag, err := r.db.Exec(ctx, query,
+	exec := executor(ctx, r.db)
+	tag, err := exec.Exec(ctx, query,
 		kyc.ID,
+		kyc.DocumentType,
+		kyc.DocumentNumber,
+		kyc.FrontImageURL,
+		kyc.BackImageURL,
+		kyc.Selfie3DURL,
 		kyc.LivenessScore,
 		kyc.RetryCount,
 		kyc.Status.String(),
 		rejectionReason,
+		kyc.ReviewedBy,
+		kyc.ReviewedAt,
 		kyc.UpdatedAt,
 	)
 	if err != nil {
 		return fmt.Errorf("error updating kyc verification: %w", err)
 	}
 	if tag.RowsAffected() == 0 {
-		return domain.ErrUserNotFound
+		return domain.ErrKYCNotFound
 	}
 	return nil
 }
@@ -145,6 +203,8 @@ func (r *kycRepository) scanKYC(row pgx.Row) (*domain.KYCVerification, error) {
 		&k.RetryCount,
 		&statusStr,
 		&rejectionReason,
+		&k.ReviewedBy,
+		&k.ReviewedAt,
 		&k.CreatedAt,
 		&k.UpdatedAt,
 	)

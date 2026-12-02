@@ -1,0 +1,13 @@
+# Railway Deployment Manifest for Thumbi Core API (Go + Gin + PostgreSQL/PostGIS)
+# Decoupled from local developer machines; inject all secrets via Railway Service Variables.
+
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "Dockerfile"
+
+[deploy]
+healthcheckPath = "/ready"
+healthcheckTimeout = 30
+restartPolicyType = "ON_FAILURE"
+restartPolicyMaxRetries = 5
+numReplicas = 1

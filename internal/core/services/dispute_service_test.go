@@ -496,3 +496,31 @@ func TestDisputeService_ResolveDispute_ValidationAndTransaction(t *testing.T) {
 		mockPaymentGateway.AssertExpectations(t)
 	})
 }
+
+func TestDisputeService_ListUserDisputes(t *testing.T) {
+	ctx := context.Background()
+	passengerID := uuid.MustParse("01960000-0000-7000-8000-000000000815")
+	dispID := uuid.MustParse("01960000-0000-7000-8000-000000000816")
+
+	t.Run("filtra disputas del usuario autenticado", func(t *testing.T) {
+		mockDisputeRepo := new(MockDisputeRepository)
+		mockDisputeRepo.On("ListByUserID", ctx, passengerID, 20, 0).Return([]*domain.Dispute{
+			{
+				ID:          dispID,
+				ReporterID:  passengerID,
+				Reason:      domain.DisputeReasonNoShow,
+				Description: "No llegó",
+				Status:      domain.DisputeStatusOpened,
+				CreatedAt:   time.Now().UTC(),
+				UpdatedAt:   time.Now().UTC(),
+			},
+		}, nil)
+
+		svc := services.NewDisputeService(mockDisputeRepo, nil, nil, nil)
+		res, err := svc.ListUserDisputes(ctx, passengerID, 0, -1)
+		require.NoError(t, err)
+		require.Len(t, res, 1)
+		assert.Equal(t, dispID, res[0].ID)
+		mockDisputeRepo.AssertExpectations(t)
+	})
+}

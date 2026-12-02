@@ -50,6 +50,37 @@ type Config struct {
 	// Orígenes autorizados para CORS (Web Domains y Móvil)
 	AllowedOrigins string `env:"ALLOWED_ORIGINS"`
 	AppURL         string `env:"APP_URL"`
+
+	// Proveedor de Email Transaccional $0 (noop | brevo | resend)
+	// Nota de entregabilidad (SPF/DKIM/DMARC): configure el dominio remitente en Brevo/Resend
+	// publicando registros TXT SPF (v=spf1), CNAME/TXT DKIM y DMARC (v=DMARC1; p=quarantine)
+	// antes de usar EMAIL_PROVIDER=brevo|resend en producción.
+	EmailProvider    string        `env:"EMAIL_PROVIDER" envDefault:"noop"`
+	EmailAPIKey      string        `env:"EMAIL_API_KEY"`
+	EmailFromAddress string        `env:"EMAIL_FROM_ADDRESS"`
+	EmailFromName    string        `env:"EMAIL_FROM_NAME" envDefault:"Thumbi"`
+	EmailAPIBaseURL  string        `env:"EMAIL_API_BASE_URL"`
+	EmailVerifyTTL   time.Duration `env:"EMAIL_VERIFY_TTL" envDefault:"24h"`
+	PasswordResetTTL time.Duration `env:"PASSWORD_RESET_TTL" envDefault:"30m"`
+
+	// Almacenamiento de documentos KYC y vehículos ($0: local | r2 | s3)
+	StorageProvider        string `env:"STORAGE_PROVIDER" envDefault:"local"`
+	StorageLocalDir        string `env:"STORAGE_LOCAL_DIR" envDefault:"./storage/documents"`
+	StorageBucket          string `env:"STORAGE_BUCKET"`
+	StorageEndpoint        string `env:"STORAGE_ENDPOINT"`
+	StorageRegion          string `env:"STORAGE_REGION" envDefault:"auto"`
+	StorageAccessKeyID     string `env:"STORAGE_ACCESS_KEY_ID"`
+	StorageSecretAccessKey string `env:"STORAGE_SECRET_ACCESS_KEY"`
+	StoragePublicBaseURL   string `env:"STORAGE_PUBLIC_BASE_URL"`
+
+	// Pasarela de Pagos Mercado Pago Checkout Pro / Payments API
+	PaymentProvider          string `env:"PAYMENT_PROVIDER" envDefault:"mock"`
+	MercadoPagoAccessToken   string `env:"MERCADOPAGO_ACCESS_TOKEN"`
+	MercadoPagoWebhookSecret string `env:"MERCADOPAGO_WEBHOOK_SECRET"`
+	MercadoPagoPublicKey     string `env:"MERCADOPAGO_PUBLIC_KEY"`
+	MercadoPagoBaseURL       string `env:"MERCADOPAGO_BASE_URL" envDefault:"https://api.mercadopago.com"`
+	MercadoPagoSandbox       bool   `env:"MERCADOPAGO_SANDBOX" envDefault:"true"`
+	APIPublicURL             string `env:"API_PUBLIC_URL"`
 }
 
 // IsLocalOrDev indica si la aplicación corre explícitamente en entorno local o de desarrollo.
@@ -75,6 +106,11 @@ var secretFileMappings = []string{
 	"WEBHOOK_SECRET",
 	"GOOGLE_CLIENT_ID",
 	"APPLE_CLIENT_ID",
+	"EMAIL_API_KEY",
+	"STORAGE_ACCESS_KEY_ID",
+	"STORAGE_SECRET_ACCESS_KEY",
+	"MERCADOPAGO_ACCESS_TOKEN",
+	"MERCADOPAGO_WEBHOOK_SECRET",
 }
 
 // LoadConfig carga variables de entorno desde un archivo .env si existe,
@@ -197,6 +233,105 @@ func (c *Config) Validate() error {
 		return err
 	}
 
+	// 6. Proveedor de Email Transaccional ($0 tier Brevo / Resend o noop en desarrollo/pruebas)
+	emailProvider := strings.ToLower(strings.TrimSpace(c.EmailProvider))
+	if emailProvider == "" {
+		emailProvider = "noop"
+	}
+	switch emailProvider {
+	case "noop":
+		c.EmailProvider = "noop"
+	case "brevo", "resend":
+		c.EmailProvider = emailProvider
+		if strings.TrimSpace(c.EmailAPIKey) == "" || isKnownPlaceholderSecret(c.EmailAPIKey) {
+			return fmt.Errorf("EMAIL_API_KEY es obligatorio y válido cuando EMAIL_PROVIDER=%s", emailProvider)
+		}
+		if strings.TrimSpace(c.EmailFromAddress) == "" || !strings.Contains(c.EmailFromAddress, "@") {
+			return fmt.Errorf("EMAIL_FROM_ADDRESS debe ser un correo válido cuando EMAIL_PROVIDER=%s", emailProvider)
+		}
+		if strings.TrimSpace(c.EmailAPIBaseURL) != "" {
+			if err := validateHTTPSAPIURL("EMAIL_API_BASE_URL", c.EmailAPIBaseURL, isLocalOrDev); err != nil {
+				return err
+			}
+		}
+	default:
+		return fmt.Errorf("EMAIL_PROVIDER inválido (%q): valores permitidos son 'noop', 'brevo' o 'resend'", c.EmailProvider)
+	}
+
+	// 7. Proveedor de Almacenamiento de Documentos ($0 local | Cloudflare R2 | S3)
+	storageProvider := strings.ToLower(strings.TrimSpace(c.StorageProvider))
+	if storageProvider == "" {
+		storageProvider = "local"
+	}
+	switch storageProvider {
+	case "local":
+		c.StorageProvider = "local"
+		if strings.TrimSpace(c.StorageLocalDir) == "" {
+			c.StorageLocalDir = "./storage/documents"
+		}
+	case "r2", "s3":
+		c.StorageProvider = storageProvider
+		if strings.TrimSpace(c.StorageBucket) == "" {
+			return fmt.Errorf("STORAGE_BUCKET es obligatorio cuando STORAGE_PROVIDER=%s", storageProvider)
+		}
+		if strings.TrimSpace(c.StorageEndpoint) == "" {
+			return fmt.Errorf("STORAGE_ENDPOINT es obligatorio cuando STORAGE_PROVIDER=%s", storageProvider)
+		}
+		if err := validateHTTPSAPIURL("STORAGE_ENDPOINT", c.StorageEndpoint, isLocalOrDev); err != nil {
+			return err
+		}
+		if strings.TrimSpace(c.StorageAccessKeyID) == "" || isKnownPlaceholderSecret(c.StorageAccessKeyID) ||
+			strings.TrimSpace(c.StorageSecretAccessKey) == "" || isKnownPlaceholderSecret(c.StorageSecretAccessKey) {
+			return fmt.Errorf("STORAGE_ACCESS_KEY_ID y STORAGE_SECRET_ACCESS_KEY son obligatorios y válidos cuando STORAGE_PROVIDER=%s", storageProvider)
+		}
+		if strings.TrimSpace(c.StorageRegion) == "" {
+			c.StorageRegion = "auto"
+		}
+	default:
+		return fmt.Errorf("STORAGE_PROVIDER inválido (%q): valores permitidos son 'local', 'r2' o 's3'", c.StorageProvider)
+	}
+
+	if strings.TrimSpace(c.AppURL) != "" {
+		if err := validateHTTPSAPIURL("APP_URL", c.AppURL, isLocalOrDev); err != nil {
+			return err
+		}
+	}
+
+	// 8. Pasarela de Pagos (mock en desarrollo/test | mercadopago en sandbox/producción)
+	paymentProvider := strings.ToLower(strings.TrimSpace(c.PaymentProvider))
+	if paymentProvider == "" {
+		if strings.TrimSpace(c.MercadoPagoAccessToken) != "" {
+			paymentProvider = "mercadopago"
+		} else {
+			paymentProvider = "mock"
+		}
+	}
+	switch paymentProvider {
+	case "mock":
+		c.PaymentProvider = "mock"
+	case "mercadopago":
+		c.PaymentProvider = "mercadopago"
+		if strings.TrimSpace(c.MercadoPagoAccessToken) == "" || isKnownPlaceholderSecret(c.MercadoPagoAccessToken) {
+			return fmt.Errorf("MERCADOPAGO_ACCESS_TOKEN es obligatorio y válido cuando PAYMENT_PROVIDER=mercadopago")
+		}
+		if !isLocalOrDev && (strings.TrimSpace(c.MercadoPagoWebhookSecret) == "" || isKnownPlaceholderSecret(c.MercadoPagoWebhookSecret)) {
+			return fmt.Errorf("MERCADOPAGO_WEBHOOK_SECRET es obligatorio y válido cuando PAYMENT_PROVIDER=mercadopago en el entorno %q", envName)
+		}
+		if strings.TrimSpace(c.MercadoPagoBaseURL) == "" {
+			c.MercadoPagoBaseURL = "https://api.mercadopago.com"
+		}
+		if err := validateHTTPSAPIURL("MERCADOPAGO_BASE_URL", c.MercadoPagoBaseURL, isLocalOrDev); err != nil {
+			return err
+		}
+		if strings.TrimSpace(c.APIPublicURL) != "" {
+			if err := validateHTTPSAPIURL("API_PUBLIC_URL", c.APIPublicURL, isLocalOrDev); err != nil {
+				return err
+			}
+		}
+	default:
+		return fmt.Errorf("PAYMENT_PROVIDER inválido (%q): valores permitidos son 'mock' o 'mercadopago'", c.PaymentProvider)
+	}
+
 	return nil
 }
 
@@ -225,6 +360,9 @@ func validateDatabaseURL(rawURL string, isLocalOrDev, isProd bool) error {
 
 func isKnownPlaceholderSecret(val string) bool {
 	trimmed := strings.ToLower(strings.TrimSpace(val))
+	if strings.HasPrefix(trimmed, "replace_with_") || strings.HasPrefix(trimmed, "your_") {
+		return true
+	}
 	switch trimmed {
 	case "",
 		"thumbi_secret",
@@ -237,7 +375,10 @@ func isKnownPlaceholderSecret(val string) bool {
 		"generate_a_cryptographically_secure_webhook_secret_at_least_32_chars",
 		"your_google_oauth_client_id.apps.googleusercontent.com",
 		"my_gemini_api_key",
-		"my_app_url":
+		"my_app_url",
+		"replace_with_brevo_or_resend_api_key",
+		"replace_with_mercadopago_access_token",
+		"replace_with_mercadopago_webhook_secret":
 		return true
 	default:
 		return false
@@ -314,6 +455,21 @@ func isInternalHost(host string) bool {
 	}
 	// Nombre de servicio Docker/Kubernetes de una sola etiqueta (ej. "osrm", "osrm-routing")
 	return !strings.Contains(host, ".")
+}
+
+func validateHTTPSAPIURL(name, rawURL string, isLocalOrDev bool) error {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || parsed.Host == "" {
+		return fmt.Errorf("%s inválida: %q", name, rawURL)
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme == "https" {
+		return nil
+	}
+	if scheme == "http" && isLocalOrDev && isInternalHost(strings.ToLower(parsed.Hostname())) {
+		return nil
+	}
+	return fmt.Errorf("%s debe usar https:// para proteger credenciales en tránsito", name)
 }
 
 // loadDotEnv parsea pares clave=valor de un archivo .env y los exporta mediante os.Setenv

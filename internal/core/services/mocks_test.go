@@ -112,6 +112,69 @@ func (m *MockSessionRepository) Delete(ctx context.Context, sessionID uuid.UUID)
 	return args.Error(0)
 }
 
+func (m *MockSessionRepository) DeleteByUserID(ctx context.Context, userID uuid.UUID) error {
+	for _, call := range m.ExpectedCalls {
+		if call.Method == "DeleteByUserID" {
+			args := m.Called(ctx, userID)
+			return args.Error(0)
+		}
+	}
+	return nil
+}
+
+// MockAuthTokenRepository
+type MockAuthTokenRepository struct {
+	mock.Mock
+}
+
+func (m *MockAuthTokenRepository) Create(ctx context.Context, token *domain.AuthToken) error {
+	args := m.Called(ctx, token)
+	return args.Error(0)
+}
+
+func (m *MockAuthTokenRepository) RevokeActiveByUser(ctx context.Context, userID uuid.UUID, purpose domain.AuthTokenPurpose, revokedAt time.Time) error {
+	args := m.Called(ctx, userID, purpose, revokedAt)
+	return args.Error(0)
+}
+
+func (m *MockAuthTokenRepository) ConsumeByTokenHash(ctx context.Context, purpose domain.AuthTokenPurpose, tokenHash string, now time.Time) (*domain.AuthToken, error) {
+	args := m.Called(ctx, purpose, tokenHash, now)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).(*domain.AuthToken), args.Error(1)
+}
+
+// MockEmailSender
+type MockEmailSender struct {
+	mock.Mock
+}
+
+func (m *MockEmailSender) SendVerificationEmail(ctx context.Context, toEmail, firstName, verifyURL, rawToken string) error {
+	args := m.Called(ctx, toEmail, firstName, verifyURL, rawToken)
+	return args.Error(0)
+}
+
+func (m *MockEmailSender) SendPasswordResetEmail(ctx context.Context, toEmail, firstName, resetURL, rawToken string) error {
+	args := m.Called(ctx, toEmail, firstName, resetURL, rawToken)
+	return args.Error(0)
+}
+
+// MockPasswordHasher
+type MockPasswordHasher struct {
+	mock.Mock
+}
+
+func (m *MockPasswordHasher) Hash(plain string) (string, error) {
+	args := m.Called(plain)
+	return args.String(0), args.Error(1)
+}
+
+func (m *MockPasswordHasher) Compare(hashed, plain string) error {
+	args := m.Called(hashed, plain)
+	return args.Error(0)
+}
+
 // MockOAuthProvider
 type MockOAuthProvider struct {
 	mock.Mock
@@ -156,22 +219,27 @@ func (m *MockKYCRepository) GetLatestByUserID(ctx context.Context, userID uuid.U
 	return args.Get(0).(*domain.KYCVerification), args.Error(1)
 }
 
+func (m *MockKYCRepository) ListPending(ctx context.Context, limit, offset int) ([]*domain.KYCVerification, error) {
+	args := m.Called(ctx, limit, offset)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).([]*domain.KYCVerification), args.Error(1)
+}
+
 func (m *MockKYCRepository) Update(ctx context.Context, kyc *domain.KYCVerification) error {
 	args := m.Called(ctx, kyc)
 	return args.Error(0)
 }
 
-// MockBiometricsProvider
-type MockBiometricsProvider struct {
+// MockDocumentStorage
+type MockDocumentStorage struct {
 	mock.Mock
 }
 
-func (m *MockBiometricsProvider) VerifyIdentity(ctx context.Context, docType, frontBase64, backBase64, selfie3DBase64 string) (*ports.BiometricEvaluationResult, error) {
-	args := m.Called(ctx, docType, frontBase64, backBase64, selfie3DBase64)
-	if args.Get(0) == nil {
-		return nil, args.Error(1)
-	}
-	return args.Get(0).(*ports.BiometricEvaluationResult), args.Error(1)
+func (m *MockDocumentStorage) SaveDocument(ctx context.Context, category string, ownerID uuid.UUID, docName, base64OrDataURL string) (string, error) {
+	args := m.Called(ctx, category, ownerID, docName, base64OrDataURL)
+	return args.String(0), args.Error(1)
 }
 
 // MockVehicleRepository
@@ -200,6 +268,22 @@ func (m *MockVehicleRepository) GetByUserID(ctx context.Context, userID uuid.UUI
 	return args.Get(0).(*domain.Vehicle), args.Error(1)
 }
 
+func (m *MockVehicleRepository) ListByUserID(ctx context.Context, userID uuid.UUID) ([]*domain.Vehicle, error) {
+	args := m.Called(ctx, userID)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).([]*domain.Vehicle), args.Error(1)
+}
+
+func (m *MockVehicleRepository) ListPending(ctx context.Context, limit, offset int) ([]*domain.Vehicle, error) {
+	args := m.Called(ctx, limit, offset)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).([]*domain.Vehicle), args.Error(1)
+}
+
 func (m *MockVehicleRepository) GetByPlateNumber(ctx context.Context, plateNumber string) (*domain.Vehicle, error) {
 	args := m.Called(ctx, plateNumber)
 	if args.Get(0) == nil {
@@ -211,6 +295,14 @@ func (m *MockVehicleRepository) GetByPlateNumber(ctx context.Context, plateNumbe
 func (m *MockVehicleRepository) Update(ctx context.Context, vehicle *domain.Vehicle) error {
 	args := m.Called(ctx, vehicle)
 	return args.Error(0)
+}
+
+func (m *MockVehicleRepository) SetActive(ctx context.Context, userID, vehicleID uuid.UUID) ([]*domain.Vehicle, error) {
+	args := m.Called(ctx, userID, vehicleID)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).([]*domain.Vehicle), args.Error(1)
 }
 
 // MockNotifier
@@ -239,6 +331,14 @@ func (m *MockTripRepository) FindByID(ctx context.Context, id uuid.UUID) (*domai
 		return nil, args.Error(1)
 	}
 	return args.Get(0).(*domain.Trip), args.Error(1)
+}
+
+func (m *MockTripRepository) FindByDriverID(ctx context.Context, driverID uuid.UUID, limit, offset int) ([]*domain.Trip, error) {
+	args := m.Called(ctx, driverID, limit, offset)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).([]*domain.Trip), args.Error(1)
 }
 
 func (m *MockTripRepository) FindByIDsForUpdate(ctx context.Context, ids []uuid.UUID) ([]*domain.Trip, error) {
@@ -424,6 +524,19 @@ func (m *MockPaymentGateway) ProcessRefund(ctx context.Context, gatewayRef strin
 	return args.Get(0).(*ports.RefundResult), args.Error(1)
 }
 
+// MockVerifyingPaymentGateway extiende MockPaymentGateway implementando ports.PaymentVerifier.
+type MockVerifyingPaymentGateway struct {
+	MockPaymentGateway
+}
+
+func (m *MockVerifyingPaymentGateway) VerifyPayment(ctx context.Context, paymentRef string) (*ports.VerifiedPayment, error) {
+	args := m.Called(ctx, paymentRef)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).(*ports.VerifiedPayment), args.Error(1)
+}
+
 // MockReviewRepository
 type MockReviewRepository struct {
 	mock.Mock
@@ -502,6 +615,14 @@ func (m *MockDisputeRepository) List(ctx context.Context, limit, offset int) ([]
 	return args.Get(0).([]*domain.Dispute), args.Error(1)
 }
 
+func (m *MockDisputeRepository) ListByUserID(ctx context.Context, userID uuid.UUID, limit, offset int) ([]*domain.Dispute, error) {
+	args := m.Called(ctx, userID, limit, offset)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).([]*domain.Dispute), args.Error(1)
+}
+
 // MockReputationService
 type MockReputationService struct {
 	mock.Mock
@@ -554,6 +675,14 @@ func (m *MockDisputeService) GetDisputeByID(ctx context.Context, disputeID uuid.
 
 func (m *MockDisputeService) ListDisputes(ctx context.Context, limit, offset int) ([]*ports.DisputeDTO, error) {
 	args := m.Called(ctx, limit, offset)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).([]*ports.DisputeDTO), args.Error(1)
+}
+
+func (m *MockDisputeService) ListUserDisputes(ctx context.Context, userID uuid.UUID, limit, offset int) ([]*ports.DisputeDTO, error) {
+	args := m.Called(ctx, userID, limit, offset)
 	if args.Get(0) == nil {
 		return nil, args.Error(1)
 	}

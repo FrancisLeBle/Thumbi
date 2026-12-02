@@ -1,4 +1,4 @@
-import React, { useContext, useEffect, useState } from 'react';
+import React, { useCallback, useContext, useEffect, useState } from 'react';
 import {
   ChevronLeft,
   Share2,
@@ -6,17 +6,30 @@ import {
   Star,
   Check,
   Loader2,
-  Search,
-  PlusCircle,
-  User,
-  MessageCircle,
+  ExternalLink,
+  RefreshCw,
+  ShieldCheck,
+  XCircle,
 } from 'lucide-react';
-import { Trip, Booking, TripSearchResult, PlatformPricingConfig } from '../types';
+import {
+  Trip,
+  Booking,
+  TripSearchResult,
+  PlatformPricingConfig,
+  BookingPricingQuote,
+} from '../types';
 import { bookingService } from '../services/bookingService';
 import { ApiClientError, hasValidAuthToken } from '../services/apiClient';
 import { getErrorMessage } from '../utils/errorHelpers';
+import {
+  formatArrivalHour,
+  formatIsoHour,
+  formatRelativeDateTimeFromIso,
+  getDefaultDepartureDateTime,
+} from '../utils/dateHelpers';
 import { Toast } from '../components/Toast';
 import { ContactDriverModal } from '../components/ContactDriverModal';
+import { BottomNav, BottomNavTab } from '../components/BottomNav';
 import { useTripContext } from '../context/TripContext';
 import { useToast } from '../context/ToastContext';
 import { UserContext } from '../context/UserContext';
@@ -44,26 +57,36 @@ export interface BookingTripDetails extends Partial<TripSearchResult>, Partial<T
   durationMinutes?: number;
 }
 
+export const PENDING_MP_BOOKING_STORAGE_KEY = 'thumbi_pending_mp_booking';
+
+export interface StoredPendingMpBookingContext {
+  bookingId: string;
+  trip: BookingTripDetails;
+}
+
 export interface BookingScreenProps {
   trip?: BookingTripDetails;
+  restoredBooking?: Booking | null;
+  initialMpReturnStatus?: 'approved' | 'pending' | 'failure' | null;
+  onRestoredBookingConsumed?: () => void;
   onBookingSuccess?: (booking: Booking) => void;
   onBack?: () => void;
   onNavigateToTrips?: () => void;
   onNavigateToHome?: () => void;
+  onNavigateToPublish?: () => void;
+  onNavigateToProfile?: () => void;
   onRequireAuth?: (message?: string) => void;
 }
 
 const defaultMockTrip: BookingTripDetails = {
   id: 'trip-carlos-1',
   driverId: 'drv-carlos-101',
-  driverName: 'Carlos M.',
+  driverName: 'Carlos',
   driverRating: 4.9,
   driverReviewsCount: 24,
   driverVerified: true,
-  driverPhoneNumber: '+5491148291123',
   carModel: 'Toyota Corolla',
   carColor: 'Blanco',
-  carPlate: 'AA 123 CD',
   durationMinutes: 45,
   origin: 'Palermo, CABA',
   destination: 'Pilar, Buenos Aires',
@@ -71,15 +94,21 @@ const defaultMockTrip: BookingTripDetails = {
   destinationAddress: 'Las Palmas del Pilar, Pilar',
   pricePerSeat: 3500,
   availableSeats: 2,
-  departureTime: '2026-09-17T18:30:00Z',
-  status: 'SCHEDULED',
+  departureTime: new Date(`${getDefaultDepartureDateTime(18, 30)}:00`).toISOString(),
+  status: 'PUBLISHED',
 };
 
 export const BookingScreen: React.FC<BookingScreenProps> = ({
   trip = defaultMockTrip,
+  restoredBooking = null,
+  initialMpReturnStatus = null,
+  onRestoredBookingConsumed,
   onBookingSuccess,
   onBack,
   onNavigateToTrips,
+  onNavigateToHome,
+  onNavigateToPublish,
+  onNavigateToProfile,
   onRequireAuth,
 }) => {
   const { refreshTrips, isLoading: isTripLoading } = useTripContext();
@@ -91,19 +120,28 @@ export const BookingScreen: React.FC<BookingScreenProps> = ({
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [isConfirmed, setIsConfirmed] = useState<boolean>(false);
   const [confirmedBooking, setConfirmedBooking] = useState<Booking | null>(null);
-  const [tripPinCode, setTripPinCode] = useState<string>('4829');
+  const [pendingMpBooking, setPendingMpBooking] = useState<Booking | null>(null);
+  const [manualPaymentId, setManualPaymentId] = useState<string>('');
+  const [isCheckingStatus, setIsCheckingStatus] = useState<boolean>(false);
+  const [isCancellingPending, setIsCancellingPending] = useState<boolean>(false);
+  const [confirmedDriverPhone, setConfirmedDriverPhone] = useState<string>('');
+  const [confirmedWhatsappUrl, setConfirmedWhatsappUrl] = useState<string>('');
+  const [tripPinCode, setTripPinCode] = useState<string>('');
   const [isContactModalOpen, setIsContactModalOpen] = useState<boolean>(false);
+  const [isContactLoading, setIsContactLoading] = useState<boolean>(false);
+  const [contactErrorMessage, setContactErrorMessage] = useState<string | null>(null);
+  const [liveQuote, setLiveQuote] = useState<BookingPricingQuote | null>(null);
   const [pricingConfig, setPricingConfig] = useState<Pick<
     PlatformPricingConfig,
-    'passenger_service_fee_bps' | 'passenger_service_fee_percent' | 'passenger_fixed_fee'
+    'passengerServiceFeeBps' | 'passengerServiceFeePercent' | 'passengerFixedFee'
   >>({
-    passenger_service_fee_bps: 1500,
-    passenger_service_fee_percent: 15,
-    passenger_fixed_fee: { amount: 0, currency: 'ARS' },
+    passengerServiceFeeBps: 1500,
+    passengerServiceFeePercent: 15,
+    passengerFixedFee: { amount: 0, currency: 'ARS' },
   });
   const [toast, setToast] = useState<{
     message: string;
-    type: 'error' | 'success';
+    type: 'error' | 'success' | 'info';
   } | null>(null);
 
   useEffect(() => {
@@ -111,7 +149,7 @@ export const BookingScreen: React.FC<BookingScreenProps> = ({
     bookingService
       .getPricingConfig()
       .then((cfg) => {
-        if (active && cfg && typeof cfg.passenger_service_fee_bps === 'number') {
+        if (active && cfg && typeof cfg.passengerServiceFeeBps === 'number') {
           setPricingConfig(cfg);
         }
       })
@@ -123,43 +161,146 @@ export const BookingScreen: React.FC<BookingScreenProps> = ({
     };
   }, []);
 
-  const isBusy = isLoading || isTripLoading;
+  useEffect(() => {
+    let active = true;
+    if (!trip.id) return undefined;
+    bookingService
+      .quoteBookingPrice(trip.id, seatsRequested)
+      .then((quote) => {
+        if (active && quote && quote.totalPrice) {
+          setLiveQuote(quote);
+        }
+      })
+      .catch(() => {
+        if (active) {
+          setLiveQuote(null);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [trip.id, seatsRequested]);
 
-  const driverName = trip.driverName || 'Carlos M.';
+  const clearPendingMpStorage = useCallback(() => {
+    try {
+      sessionStorage.removeItem(PENDING_MP_BOOKING_STORAGE_KEY);
+    } catch {
+      // ignore storage failures
+    }
+  }, []);
+
+  const finalizeConfirmedBooking = useCallback(
+    async (finalBooking: Booking, toastMessage?: string) => {
+      clearPendingMpStorage();
+      setPendingMpBooking(null);
+
+      let resolvedPin = '';
+      setContactErrorMessage(null);
+      try {
+        const contactLink = await bookingService.getContactLink(finalBooking.id);
+        if (contactLink?.driverPhone) {
+          setConfirmedDriverPhone(contactLink.driverPhone);
+        } else {
+          setConfirmedDriverPhone('');
+        }
+        if (contactLink?.whatsappUrl) {
+          setConfirmedWhatsappUrl(contactLink.whatsappUrl);
+        } else {
+          setConfirmedWhatsappUrl('');
+        }
+        if (contactLink?.pin) {
+          resolvedPin = contactLink.pin;
+        }
+      } catch (err: unknown) {
+        setConfirmedDriverPhone('');
+        setConfirmedWhatsappUrl('');
+        if (err instanceof ApiClientError) {
+          setContactErrorMessage(getErrorMessage(err.code, err.message));
+        }
+      }
+
+      await refreshTrips().catch(() => {});
+
+      setTripPinCode(resolvedPin);
+      setConfirmedBooking(finalBooking);
+      setIsConfirmed(true);
+
+      const msg =
+        toastMessage || '¡Reserva confirmada con éxito! Fondos asegurados en Escrow.';
+      setToast({ message: msg, type: 'success' });
+      showGlobalToast(msg, 'success');
+    },
+    [clearPendingMpStorage, refreshTrips, showGlobalToast]
+  );
+
+  useEffect(() => {
+    if (!restoredBooking) return;
+    onRestoredBookingConsumed?.();
+
+    if (restoredBooking.status === 'CONFIRMED' || restoredBooking.status === 'COMPLETED') {
+      void finalizeConfirmedBooking(restoredBooking);
+      return;
+    }
+
+    if (restoredBooking.status === 'PENDING_PAYMENT') {
+      setPendingMpBooking(restoredBooking);
+      if (initialMpReturnStatus === 'failure') {
+        const msg =
+          'El pago en Mercado Pago no se completó. Puedes reintentar o cancelar la reserva.';
+        setToast({ message: msg, type: 'error' });
+        showGlobalToast(msg, 'error');
+      } else if (initialMpReturnStatus === 'pending') {
+        const msg =
+          'Tu pago está pendiente de acreditación en Mercado Pago. Verifica nuevamente en unos segundos.';
+        setToast({ message: msg, type: 'info' });
+        showGlobalToast(msg, 'info');
+      }
+      return;
+    }
+
+    clearPendingMpStorage();
+    setPendingMpBooking(null);
+    const statusMsg =
+      restoredBooking.status === 'EXPIRED'
+        ? 'La reserva expiró antes de acreditarse el pago.'
+        : 'La reserva ya no se encuentra pendiente de pago.';
+    setToast({ message: statusMsg, type: 'error' });
+    showGlobalToast(statusMsg, 'error');
+  }, [
+    restoredBooking,
+    initialMpReturnStatus,
+    onRestoredBookingConsumed,
+    finalizeConfirmedBooking,
+    clearPendingMpStorage,
+    showGlobalToast,
+  ]);
+
+  const isBusy = isLoading || isTripLoading || isCheckingStatus || isCancellingPending;
+
+  const driverName =
+    (isConfirmed ? confirmedBooking?.tripSummary?.driverFullName : undefined) ||
+    trip.driverFirstName ||
+    trip.driverName ||
+    'Conductor';
   const driverRating = trip.driverRating ? trip.driverRating.toFixed(1) : '4.9';
   const driverTripsCount = trip.driverReviewsCount || 24;
   const isDriverVerified = trip.driverVerified !== false;
-  const carDescription = `${trip.carModel || 'Toyota Corolla'} • ${trip.carColor || 'Blanco'} • ${
-    trip.carPlate || 'AA 123 CD'
-  }`;
+  const confirmedPlate = isConfirmed
+    ? confirmedBooking?.tripSummary?.vehiclePlate || trip.carPlate || ''
+    : '';
+  const carDescription = [
+    trip.carModel || 'Vehículo verificado',
+    trip.carColor || '',
+    confirmedPlate,
+  ]
+    .filter(Boolean)
+    .join(' • ');
 
   // Formato de horarios
-  const formatDepartureHour = (isoStr: string) => {
-    try {
-      const d = new Date(isoStr);
-      if (isNaN(d.getTime())) return '18:30 hs';
-      return `${d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false })} hs`;
-    } catch {
-      return '18:30 hs';
-    }
-  };
-
-  const calculateArrivalHour = (isoStr: string, durationMinutes: number) => {
-    try {
-      const d = new Date(isoStr);
-      if (isNaN(d.getTime())) return '19:15 hs';
-      const arrival = new Date(d.getTime() + durationMinutes * 60 * 1000);
-      return `${arrival.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false })} hs`;
-    } catch {
-      return '19:15 hs';
-    }
-  };
-
-  const departureTimeFormatted = formatDepartureHour(trip.departureTime);
-  const arrivalTimeFormatted = calculateArrivalHour(
-    trip.departureTime,
-    trip.durationMinutes || 45
-  );
+  const departureHourOnly = formatIsoHour(trip.departureTime);
+  const departureTimeFormatted = departureHourOnly === '--:--' ? departureHourOnly : `${departureHourOnly} hs`;
+  const arrivalHourOnly = formatArrivalHour(trip.departureTime, trip.durationMinutes || 45);
+  const arrivalTimeFormatted = arrivalHourOnly === '--:--' ? arrivalHourOnly : `${arrivalHourOnly} hs`;
 
   // Ciudades limpias para visualizador de ruta
   const cleanCity = (place: string) => {
@@ -178,18 +319,26 @@ export const BookingScreen: React.FC<BookingScreenProps> = ({
     .substring(0, 2)
     .toUpperCase() || 'CM';
 
-  // Cálculos de costo con desglose transparente (Base para el conductor + Service Fee parametrizable)
+  // Cálculos de costo con desglose transparente desde GET /v1/pricing/quote (fallback a config activa)
   const seatPrice = trip.pricePerSeat || 3500;
-  const baseAmount = seatPrice * seatsRequested;
-  const baseCents = Math.round(baseAmount * 100);
-  const feeBps = Math.max(0, pricingConfig.passenger_service_fee_bps);
-  const pctFeeCents = Math.floor((baseCents * feeBps + 5000) / 10000);
-  const fixedFeeCents = Math.max(0, pricingConfig.passenger_fixed_fee?.amount ?? 0);
-  const serviceFee = (pctFeeCents + fixedFeeCents) / 100;
-  const totalPrice = (baseCents + pctFeeCents + fixedFeeCents) / 100;
-  const serviceFeePercentLabel = Number.isInteger(pricingConfig.passenger_service_fee_percent)
-    ? pricingConfig.passenger_service_fee_percent.toFixed(0)
-    : pricingConfig.passenger_service_fee_percent.toFixed(1);
+  const fallbackBaseCents = Math.round(seatPrice * seatsRequested * 100);
+  const feeBps = Math.max(0, pricingConfig.passengerServiceFeeBps);
+  const fallbackPctFeeCents = Math.floor((fallbackBaseCents * feeBps + 5000) / 10000);
+  const fallbackFixedFeeCents = Math.max(0, pricingConfig.passengerFixedFee?.amount ?? 0);
+
+  const baseAmount = liveQuote ? liveQuote.baseAmount.amount / 100 : fallbackBaseCents / 100;
+  const serviceFee = liveQuote
+    ? liveQuote.platformFee.amount / 100
+    : (fallbackPctFeeCents + fallbackFixedFeeCents) / 100;
+  const totalPrice = liveQuote
+    ? liveQuote.totalPrice.amount / 100
+    : (fallbackBaseCents + fallbackPctFeeCents + fallbackFixedFeeCents) / 100;
+  const activeFeePercent = liveQuote
+    ? liveQuote.serviceFeePercent
+    : pricingConfig.passengerServiceFeePercent;
+  const serviceFeePercentLabel = Number.isInteger(activeFeePercent)
+    ? activeFeePercent.toFixed(0)
+    : activeFeePercent.toFixed(1);
 
   const handleShare = async () => {
     const shareText = `Viaje en Thumbi con ${driverName}: ${trip.origin} → ${trip.destination} a las ${departureTimeFormatted}`;
@@ -245,22 +394,41 @@ export const BookingScreen: React.FC<BookingScreenProps> = ({
         seatsRequested,
       });
 
-      await refreshTrips().catch(() => {});
+      const checkoutUrl =
+        created.paymentIntent?.checkoutUrl ||
+        created.checkoutUrl ||
+        created.paymentIntent?.sandboxInitPoint;
 
-      // Extraemos o generamos un código PIN de viaje de 4 dígitos
-      const derivedPin = created.id.replace(/\D/g, '').slice(-4) || '4829';
-      const finalPin = derivedPin.length === 4 ? derivedPin : '4829';
+      if (created.status === 'PENDING_PAYMENT' && checkoutUrl) {
+        try {
+          const pendingCtx: StoredPendingMpBookingContext = {
+            bookingId: created.id,
+            trip,
+          };
+          sessionStorage.setItem(PENDING_MP_BOOKING_STORAGE_KEY, JSON.stringify(pendingCtx));
+        } catch {
+          // ignore storage failures
+        }
+        setPendingMpBooking(created);
+        const msg =
+          'Reserva creada por 15 minutos. Completa el pago en Mercado Pago para confirmarla.';
+        setToast({ message: msg, type: 'info' });
+        showGlobalToast(msg, 'info');
+        return;
+      }
 
-      setTripPinCode(finalPin);
-      setConfirmedBooking(created);
-      setIsConfirmed(true);
+      let finalBooking = created;
+      if (created.status === 'PENDING_PAYMENT') {
+        const paymentRes = await bookingService.confirmPayment(
+          created.id,
+          created.paymentIntent?.gatewayRef || created.paymentGatewayRef
+        );
+        finalBooking = paymentRes?.booking
+          ? paymentRes.booking
+          : { ...created, status: 'CONFIRMED' };
+      }
 
-      const msg = '¡Reserva confirmada con éxito! Fondos asegurados en Escrow.';
-      setToast({
-        message: msg,
-        type: 'success',
-      });
-      showGlobalToast(msg, 'success');
+      await finalizeConfirmedBooking(finalBooking);
     } catch (err: unknown) {
       if (
         err instanceof ApiClientError &&
@@ -290,6 +458,95 @@ export const BookingScreen: React.FC<BookingScreenProps> = ({
     }
   };
 
+  const handleVerifyPendingPayment = async () => {
+    if (!pendingMpBooking || isBusy) return;
+    setIsCheckingStatus(true);
+    try {
+      const updated = await bookingService.getBookingById(pendingMpBooking.id);
+      if (updated.status === 'CONFIRMED' || updated.status === 'COMPLETED') {
+        await finalizeConfirmedBooking(updated);
+        return;
+      }
+      if (updated.status !== 'PENDING_PAYMENT') {
+        clearPendingMpStorage();
+        setPendingMpBooking(null);
+        const msg =
+          updated.status === 'EXPIRED'
+            ? 'El tiempo de 15 minutos de la reserva expiró.'
+            : 'La reserva ya fue cancelada o rechazada.';
+        setToast({ message: msg, type: 'error' });
+        showGlobalToast(msg, 'error');
+        return;
+      }
+      setPendingMpBooking((prev) => (prev ? { ...prev, ...updated } : updated));
+      const infoMsg =
+        'El pago todavía figura pendiente. Si ya abonaste, aguarda unos segundos o ingresa el ID de pago.';
+      setToast({ message: infoMsg, type: 'info' });
+    } catch (err: unknown) {
+      const msg =
+        err instanceof ApiClientError
+          ? getErrorMessage(err.code, err.message)
+          : 'No se pudo consultar el estado de la reserva.';
+      setToast({ message: msg, type: 'error' });
+    } finally {
+      setIsCheckingStatus(false);
+    }
+  };
+
+  const handleConfirmManualPaymentId = async () => {
+    if (!pendingMpBooking || isBusy) return;
+    const trimmed = manualPaymentId.trim();
+    if (!trimmed) {
+      setToast({ message: 'Ingresa el ID de operación de Mercado Pago.', type: 'error' });
+      return;
+    }
+
+    setIsCheckingStatus(true);
+    try {
+      const paymentRes = await bookingService.confirmPayment(pendingMpBooking.id, trimmed);
+      const finalBooking: Booking = paymentRes?.booking
+        ? paymentRes.booking
+        : { ...pendingMpBooking, status: 'CONFIRMED', paymentGatewayRef: trimmed };
+      setManualPaymentId('');
+      await finalizeConfirmedBooking(finalBooking);
+    } catch (err: unknown) {
+      const msg =
+        err instanceof ApiClientError
+          ? getErrorMessage(err.code, err.message)
+          : 'No pudimos validar ese ID de pago en Mercado Pago.';
+      setToast({ message: msg, type: 'error' });
+      showGlobalToast(msg, 'error');
+    } finally {
+      setIsCheckingStatus(false);
+    }
+  };
+
+  const handleCancelPendingBooking = async () => {
+    if (!pendingMpBooking || isBusy) return;
+    setIsCancellingPending(true);
+    try {
+      await bookingService.cancelBooking(
+        pendingMpBooking.id,
+        'Cancelado antes de finalizar el pago en Mercado Pago'
+      );
+      clearPendingMpStorage();
+      setPendingMpBooking(null);
+      setManualPaymentId('');
+      await refreshTrips().catch(() => {});
+      const msg = 'Reserva pendiente cancelada y asiento liberado.';
+      setToast({ message: msg, type: 'info' });
+      showGlobalToast(msg, 'info');
+    } catch (err: unknown) {
+      const msg =
+        err instanceof ApiClientError
+          ? getErrorMessage(err.code, err.message)
+          : 'No se pudo cancelar la reserva pendiente.';
+      setToast({ message: msg, type: 'error' });
+    } finally {
+      setIsCancellingPending(false);
+    }
+  };
+
   const handleGoToMyTrips = () => {
     if (onBookingSuccess && confirmedBooking) {
       onBookingSuccess(confirmedBooking);
@@ -298,12 +555,39 @@ export const BookingScreen: React.FC<BookingScreenProps> = ({
     }
   };
 
-  const handleContactDriver = () => {
+  const handleContactDriver = async () => {
     setIsContactModalOpen(true);
+    if (!confirmedBooking?.id) {
+      setContactErrorMessage('La reserva debe estar confirmada para contactar al conductor.');
+      return;
+    }
+    if (confirmedWhatsappUrl && confirmedDriverPhone) {
+      setContactErrorMessage(null);
+      return;
+    }
+    setIsContactLoading(true);
+    setContactErrorMessage(null);
+    try {
+      const contactLink = await bookingService.getContactLink(confirmedBooking.id);
+      setConfirmedDriverPhone(contactLink.driverPhone || '');
+      setConfirmedWhatsappUrl(contactLink.whatsappUrl || '');
+      if (contactLink.pin) {
+        setTripPinCode(contactLink.pin);
+      }
+    } catch (err: unknown) {
+      const msg =
+        err instanceof ApiClientError
+          ? getErrorMessage(err.code, err.message)
+          : 'No pudimos obtener el enlace de contacto del conductor.';
+      setContactErrorMessage(msg);
+      setToast({ message: msg, type: 'error' });
+    } finally {
+      setIsContactLoading(false);
+    }
   };
 
   return (
-    <div className="min-h-screen w-full flex flex-col bg-[#F8FAFC] text-[#1A1A1A] font-sans">
+    <div className="min-h-screen w-full flex flex-col bg-[#F7F9FA] text-[#1A1A1A] font-sans">
       {/* Toast Notificaciones */}
       {toast && (
         <Toast
@@ -315,7 +599,7 @@ export const BookingScreen: React.FC<BookingScreenProps> = ({
 
       {/* Main Container */}
       <div
-        className="relative w-full flex-1 flex flex-col max-w-2xl mx-auto bg-[#F8FAFC] select-none"
+        className="relative w-full flex-1 flex flex-col max-w-2xl mx-auto bg-[#F7F9FA] select-none"
         data-purpose="booking-container"
       >
         {/* ========================================================================= */}
@@ -386,7 +670,7 @@ export const BookingScreen: React.FC<BookingScreenProps> = ({
                         Fecha y Hora
                       </span>
                       <span className="text-[15px] font-semibold text-[#1A1A1A]">
-                        Hoy, {departureTimeFormatted}
+                        {formatRelativeDateTimeFromIso(trip.departureTime)}
                       </span>
                     </div>
                   </div>
@@ -438,7 +722,12 @@ export const BookingScreen: React.FC<BookingScreenProps> = ({
                         {driverName}
                       </div>
                       <div className="text-[13px] text-[#6B7280] truncate">
-                        {trip.carModel || 'Toyota Corolla'} • {trip.carPlate || 'AA 123 CD'}
+                        {[
+                          confirmedBooking?.tripSummary?.vehicleModel || trip.carModel || 'Vehículo verificado',
+                          confirmedPlate,
+                        ]
+                          .filter(Boolean)
+                          .join(' • ')}
                       </div>
                     </div>
                   </div>
@@ -482,62 +771,34 @@ export const BookingScreen: React.FC<BookingScreenProps> = ({
             </main>
             {/* END: MainContent Confirmation */}
 
-            {/* BEGIN: BottomNavigation */}
-            <nav
-              className="bg-white border-t border-gray-100 px-6 pt-2 pb-5 flex justify-between items-center z-20 shrink-0"
-              data-purpose="tab-navigation"
-            >
-              {/* Tab 1: Buscar */}
-              <button
-                type="button"
-                onClick={onBack}
-                className="flex flex-col items-center group py-1 cursor-pointer focus:outline-none"
-              >
-                <Search className="w-5 h-5 text-gray-400 group-hover:text-gray-600" />
-                <span className="text-[10px] font-medium text-gray-400 mt-1">
-                  Buscar
-                </span>
-              </button>
-
-              {/* Tab 2: Mis Viajes (Active) */}
-              <button
-                type="button"
-                onClick={handleGoToMyTrips}
-                className="flex flex-col items-center py-1 cursor-pointer focus:outline-none"
-              >
-                <div className="relative">
-                  <Car className="w-5 h-5 text-[#00A896]" />
-                </div>
-                <span className="text-[10px] font-semibold text-[#00A896] mt-1">
-                  Mis Viajes
-                </span>
-              </button>
-
-              {/* Tab 3: Publicar */}
-              <button
-                type="button"
-                onClick={onBack}
-                className="flex flex-col items-center group py-1 cursor-pointer focus:outline-none"
-              >
-                <PlusCircle className="w-5 h-5 text-gray-400 group-hover:text-gray-600" />
-                <span className="text-[10px] font-medium text-gray-400 mt-1">
-                  Publicar
-                </span>
-              </button>
-
-              {/* Tab 4: Perfil */}
-              <button
-                type="button"
-                onClick={handleGoToMyTrips}
-                className="flex flex-col items-center group py-1 cursor-pointer focus:outline-none"
-              >
-                <User className="w-5 h-5 text-gray-400 group-hover:text-gray-600" />
-                <span className="text-[10px] font-medium text-gray-400 mt-1">
-                  Perfil
-                </span>
-              </button>
-            </nav>
-            {/* END: BottomNavigation */}
+            <BottomNav
+              activeTab="trips"
+              isAuthenticated={hasActiveAuth}
+              onUnauthorizedNavigation={() => {
+                onRequireAuth?.('Debes iniciar sesión para continuar.');
+              }}
+              onTabChange={(tab: BottomNavTab) => {
+                if (tab === 'publish') {
+                  if (onNavigateToPublish) {
+                    onNavigateToPublish();
+                  } else {
+                    onBack?.();
+                  }
+                } else if (tab === 'trips') {
+                  handleGoToMyTrips();
+                } else if (tab === 'profile') {
+                  if (onNavigateToProfile) {
+                    onNavigateToProfile();
+                  } else {
+                    handleGoToMyTrips();
+                  }
+                } else if (onNavigateToHome) {
+                  onNavigateToHome();
+                } else {
+                  onBack?.();
+                }
+              }}
+            />
           </div>
         ) : (
           /* ========================================================================= */
@@ -622,17 +883,6 @@ export const BookingScreen: React.FC<BookingScreenProps> = ({
                         </span>
                       </div>
                     )}
-                    {/* Quick contact driver button */}
-                    <button
-                      id="driver-card-contact-btn"
-                      type="button"
-                      onClick={handleContactDriver}
-                      aria-label="Contactar al conductor"
-                      className="p-1.5 rounded-lg bg-[#E6F7F5] text-[#00A896] hover:bg-[#00A896] hover:text-white transition-colors cursor-pointer"
-                      title="Contactar al conductor"
-                    >
-                      <MessageCircle className="w-4 h-4" />
-                    </button>
                   </div>
                 </div>
 
@@ -704,7 +954,7 @@ export const BookingScreen: React.FC<BookingScreenProps> = ({
                     Precio por {seatsRequested} {seatsRequested === 1 ? 'asiento' : 'asientos'}
                   </span>
                   <span className="font-semibold text-[#1A1A1A]">
-                    ${(seatPrice * seatsRequested).toLocaleString('es-AR')}
+                    ${baseAmount.toLocaleString('es-AR')}
                   </span>
                 </div>
 
@@ -751,7 +1001,7 @@ export const BookingScreen: React.FC<BookingScreenProps> = ({
                 {/* Divider */}
                 <div className="border-t border-gray-100 pt-1.5 mt-1" />
 
-                {/* Row 3: Total */}
+                  {/* Row 3: Total */}
                 <div className="flex items-center justify-between pt-0.5">
                   <span className="text-[16px] font-bold text-[#1A1A1A]">Total a pagar</span>
                   <span className="text-[20px] font-extrabold text-[#00A896]">
@@ -760,33 +1010,151 @@ export const BookingScreen: React.FC<BookingScreenProps> = ({
                 </div>
               </section>
               {/* END: PricingCard */}
+
+              {/* BEGIN: MercadoPagoCheckoutCard */}
+              {pendingMpBooking && (() => {
+                const checkoutUrl =
+                  pendingMpBooking.paymentIntent?.checkoutUrl ||
+                  pendingMpBooking.checkoutUrl ||
+                  pendingMpBooking.paymentIntent?.sandboxInitPoint ||
+                  '';
+                const pendingAmountRaw = pendingMpBooking.totalPrice;
+                const pendingAmountDisplay =
+                  typeof pendingAmountRaw === 'number'
+                    ? pendingAmountRaw
+                    : pendingAmountRaw && typeof pendingAmountRaw.amount === 'number'
+                      ? pendingAmountRaw.amount / 100
+                      : totalPrice;
+
+                return (
+                  <section
+                    className="bg-white rounded-[14px] p-4 shadow-[0px_2px_8px_rgba(0,0,0,0.04)] border border-[#00A896]/30 space-y-3.5"
+                    data-purpose="mercadopago-checkout-card"
+                  >
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex items-start gap-2.5">
+                        <div className="w-9 h-9 rounded-xl bg-[#E6F7F5] text-[#00A896] flex items-center justify-center shrink-0">
+                          <ShieldCheck className="w-5 h-5" />
+                        </div>
+                        <div>
+                          <h2 className="text-[15px] font-bold text-[#1A1A1A]">
+                            Completa tu pago en Mercado Pago
+                          </h2>
+                          <p className="text-[12px] text-[#6B7280] mt-0.5">
+                            Tu asiento está reservado por 15 minutos. Total: $
+                            {pendingAmountDisplay.toLocaleString('es-AR')} ARS en garantía Escrow.
+                          </p>
+                        </div>
+                      </div>
+                    </div>
+
+                    {checkoutUrl && (
+                      <a
+                        id="mp-checkout-link-btn"
+                        href={checkoutUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="w-full h-12 bg-[#00A896] hover:bg-[#028090] text-white font-bold text-[15px] rounded-xl flex items-center justify-center gap-2 transition-all shadow-sm"
+                      >
+                        <span>Ir a pagar con Mercado Pago</span>
+                        <ExternalLink className="w-4 h-4" />
+                      </a>
+                    )}
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <button
+                        id="verify-mp-status-btn"
+                        type="button"
+                        disabled={isBusy}
+                        onClick={handleVerifyPendingPayment}
+                        className="h-11 bg-[#E6F7F5] hover:bg-[#d3f2ee] text-[#028090] font-semibold text-[13px] rounded-xl flex items-center justify-center gap-1.5 transition cursor-pointer disabled:opacity-60"
+                      >
+                        {isCheckingStatus ? (
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : (
+                          <RefreshCw className="w-4 h-4" />
+                        )}
+                        <span>Verificar estado del pago</span>
+                      </button>
+
+                      <button
+                        id="cancel-pending-mp-btn"
+                        type="button"
+                        disabled={isBusy}
+                        onClick={handleCancelPendingBooking}
+                        className="h-11 bg-white border border-red-200 hover:bg-red-50 text-[#E63946] font-semibold text-[13px] rounded-xl flex items-center justify-center gap-1.5 transition cursor-pointer disabled:opacity-60"
+                      >
+                        {isCancellingPending ? (
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : (
+                          <XCircle className="w-4 h-4" />
+                        )}
+                        <span>Cancelar reserva</span>
+                      </button>
+                    </div>
+
+                    <div className="pt-2 border-t border-gray-100 space-y-2">
+                      <label
+                        htmlFor="mp-manual-payment-id"
+                        className="block text-[12px] font-medium text-[#6B7280]"
+                      >
+                        ¿Ya pagaste y tienes el número de operación?
+                      </label>
+                      <div className="flex gap-2">
+                        <input
+                          id="mp-manual-payment-id"
+                          type="text"
+                          value={manualPaymentId}
+                          onChange={(e) => setManualPaymentId(e.target.value)}
+                          placeholder="Ej: 1234567890"
+                          className="flex-1 h-10 px-3 rounded-xl border border-gray-200 text-[13px] text-[#1A1A1A] bg-[#F7F9FA] focus:outline-none focus:border-[#00A896]"
+                        />
+                        <button
+                          id="confirm-manual-mp-id-btn"
+                          type="button"
+                          disabled={isBusy || !manualPaymentId.trim()}
+                          onClick={handleConfirmManualPaymentId}
+                          className="px-3.5 h-10 rounded-xl bg-[#1A1A1A] hover:bg-black text-white font-semibold text-[12px] transition cursor-pointer disabled:opacity-40"
+                        >
+                          Confirmar
+                        </button>
+                      </div>
+                    </div>
+                  </section>
+                );
+              })()}
+              {/* END: MercadoPagoCheckoutCard */}
             </main>
             {/* END: MainContent */}
 
             {/* BEGIN: BottomActionFooter */}
-            <footer
-              className="absolute bottom-0 inset-x-0 bg-white/95 backdrop-blur-md border-t border-gray-100 px-5 pt-3.5 pb-6 z-30 flex flex-col items-center"
-              data-purpose="action-bar"
-            >
-              {/* Main CTA Button */}
-              <button
-                id="confirm-booking-btn"
-                aria-label="Reservar Viaje"
-                type="button"
-                disabled={isBusy}
-                onClick={handleConfirmBooking}
-                className="w-full h-[52px] bg-[#00A896] hover:bg-[#008f80] active:scale-[0.99] transition-all duration-150 rounded-[12px] text-white font-bold text-[16px] tracking-tight shadow-[0px_4px_12px_rgba(0,168,150,0.25)] flex items-center justify-center select-none cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+            {!pendingMpBooking && (
+              <footer
+                className="fixed bottom-0 left-0 right-0 bg-white/95 backdrop-blur-md border-t border-[#E5E9EB] z-30"
+                data-purpose="action-bar"
               >
-                {isBusy ? (
-                  <span className="flex items-center gap-2">
-                    <Loader2 className="w-5 h-5 animate-spin" />
-                    <span>Reservando...</span>
-                  </span>
-                ) : (
-                  'Reservar'
-                )}
-              </button>
-            </footer>
+                <div className="max-w-2xl mx-auto px-5 pt-3.5 pb-[max(1.25rem,env(safe-area-inset-bottom))] flex flex-col items-center">
+                  {/* Main CTA Button */}
+                  <button
+                    id="confirm-booking-btn"
+                    aria-label="Reservar Viaje"
+                    type="button"
+                    disabled={isBusy}
+                    onClick={handleConfirmBooking}
+                    className="w-full h-[52px] bg-[#00A896] hover:bg-[#008f80] active:scale-[0.99] transition-all duration-150 rounded-[12px] text-white font-bold text-[16px] tracking-tight shadow-[0px_4px_12px_rgba(0,168,150,0.25)] flex items-center justify-center select-none cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+                  >
+                    {isBusy ? (
+                      <span className="flex items-center gap-2">
+                        <Loader2 className="w-5 h-5 animate-spin" />
+                        <span>Reservando...</span>
+                      </span>
+                    ) : (
+                      'Reservar'
+                    )}
+                  </button>
+                </div>
+              </footer>
+            )}
             {/* END: BottomActionFooter */}
           </>
         )}
@@ -796,8 +1164,12 @@ export const BookingScreen: React.FC<BookingScreenProps> = ({
           isOpen={isContactModalOpen}
           onClose={() => setIsContactModalOpen(false)}
           driverName={driverName}
-          driverPhoneNumber={trip.driverPhoneNumber || trip.driverPhone || '+5491148291123'}
+          driverPhoneNumber={isConfirmed ? confirmedDriverPhone : ''}
+          whatsappUrl={isConfirmed ? confirmedWhatsappUrl : ''}
+          bookingPin={isConfirmed ? tripPinCode : ''}
           destinationCity={destinationCity}
+          isLoading={isContactLoading}
+          errorMessage={contactErrorMessage}
         />
       </div>
     </div>

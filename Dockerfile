@@ -38,16 +38,16 @@ COPY --from=builder /app/migrations /app/migrations
 # Crear enlace simbólico para compatibilidad histórica con scripts previos
 RUN ln -sf /app/thumbi-api /app/auth-kyc-service
 
-# Ajustar permisos de usuario no privilegiado
-RUN chown -R appuser:appgroup /app
+# Ajustar permisos de usuario no privilegiado y directorio de almacenamiento temporal/piloto
+RUN mkdir -p /app/storage/documents && chown -R appuser:appgroup /app
 
 USER appuser
 
 EXPOSE 8080
 
-# Healthcheck nativo de Docker validando el endpoint /health
-HEALTHCHECK --interval=10s --timeout=5s --start-period=5s --retries=3 \
-  CMD wget --no-verbose --tries=1 --spider http://localhost:8080/health || exit 1
+# Healthcheck nativo compatible con puertos dinámicos ($PORT en Railway/Render o 8080 por defecto)
+HEALTHCHECK --interval=10s --timeout=5s --start-period=10s --retries=3 \
+  CMD sh -c 'wget --no-verbose --tries=1 --spider "http://127.0.0.1:${PORT:-8080}/health" || exit 1'
 
 ENTRYPOINT ["/app/thumbi-api"]
 

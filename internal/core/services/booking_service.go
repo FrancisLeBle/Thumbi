@@ -23,6 +23,10 @@ type BookingSettlementService interface {
 	SettleCancellationRefund(ctx context.Context, input CancellationRefundInput) (*domain.RefundTransaction, error)
 }
 
+type paymentVerificationSettlement interface {
+	VerifyPayment(ctx context.Context, gatewayRef string) (*ports.VerifiedPayment, error)
+}
+
 // BookingService implementa los casos de uso del ciclo de vida y consultas de reservas.
 type BookingService struct {
 	bookingRepo       ports.BookingRepository
@@ -254,7 +258,7 @@ func (s *BookingService) CreateBooking(ctx context.Context, input ports.CreateBo
 		return nil, fmt.Errorf("error vinculando payment_intent_id de la reserva: %w", err)
 	}
 
-	tripSummary := s.buildTripSummary(ctx, trip)
+	tripSummary := s.buildTripSummary(ctx, trip, false)
 	return s.toBookingDTO(booking, tripSummary, paymentIntent), nil
 }
 
@@ -277,8 +281,7 @@ func (s *BookingService) ConfirmBookingPayment(ctx context.Context, input ports.
 		}
 	}
 
-	// 3. Validación de Payment Intent
-	if booking.PaymentIntentID == nil || strings.TrimSpace(*booking.PaymentIntentID) == "" || *booking.PaymentIntentID != input.PaymentGatewayRef {
+	if booking.PaymentIntentID == nil || strings.TrimSpace(*booking.PaymentIntentID) == "" {
 		return nil, domain.ErrInvalidPaymentGatewayRef
 	}
 
@@ -296,9 +299,44 @@ func (s *BookingService) ConfirmBookingPayment(ctx context.Context, input ports.
 		return nil, domain.ErrPaymentFailed
 	}
 
-	// 5. Confirmar el pago ante la pasarela vía SettlementService
-	if err := s.settlement.ConfirmPayment(ctx, input.PaymentGatewayRef); err != nil {
-		return nil, err
+	// 5. Verificar y confirmar el pago ante la pasarela vía SettlementService
+	effectivePaymentRef := strings.TrimSpace(input.PaymentGatewayRef)
+	updateStoredPaymentRef := false
+
+	if verifier, ok := s.settlement.(paymentVerificationSettlement); ok {
+		verified, verifyErr := verifier.VerifyPayment(ctx, effectivePaymentRef)
+		if verifyErr != nil {
+			return nil, verifyErr
+		}
+		if verified != nil {
+			if !verified.Approved {
+				return nil, domain.ErrPaymentFailed
+			}
+			if verified.ExternalReference != "" && verified.ExternalReference != booking.ID.String() {
+				return nil, domain.ErrInvalidPaymentGatewayRef
+			}
+			if verified.Currency != booking.Currency {
+				return nil, domain.ErrCurrencyMismatch
+			}
+			if verified.Amount.Amount < booking.TotalPrice.Amount {
+				return nil, domain.ErrPaymentFailed
+			}
+			if strings.TrimSpace(verified.PaymentID) != "" {
+				effectivePaymentRef = strings.TrimSpace(verified.PaymentID)
+				updateStoredPaymentRef = effectivePaymentRef != *booking.PaymentIntentID
+			}
+		} else {
+			if *booking.PaymentIntentID != input.PaymentGatewayRef {
+				return nil, domain.ErrInvalidPaymentGatewayRef
+			}
+		}
+	} else {
+		if *booking.PaymentIntentID != input.PaymentGatewayRef {
+			return nil, domain.ErrInvalidPaymentGatewayRef
+		}
+		if err := s.settlement.ConfirmPayment(ctx, input.PaymentGatewayRef); err != nil {
+			return nil, err
+		}
 	}
 
 	// 6. Obtener datos del viaje para vincular al conductor en Escrow
@@ -311,9 +349,17 @@ func (s *BookingService) ConfirmBookingPayment(ctx context.Context, input ports.
 	if err := booking.Confirm(now); err != nil {
 		return nil, err
 	}
+	if updateStoredPaymentRef {
+		booking.SetPaymentIntentID(effectivePaymentRef)
+	}
 
 	// 8. Persistir confirmación atómica y constituir el Escrow en la misma transacción
 	err = s.runInTx(ctx, func(txCtx context.Context) error {
+		if updateStoredPaymentRef {
+			if err := s.bookingRepo.UpdatePaymentIntent(txCtx, booking.ID, effectivePaymentRef); err != nil {
+				return err
+			}
+		}
 		if err := s.bookingRepo.UpdateStatus(txCtx, booking.ID, booking.Status, nil); err != nil {
 			return err
 		}
@@ -325,7 +371,7 @@ func (s *BookingService) ConfirmBookingPayment(ctx context.Context, input ports.
 			Amount:            booking.TotalPrice,
 			BaseAmount:        booking.BaseAmount,
 			PlatformFee:       booking.PlatformFee,
-			PaymentGatewayRef: input.PaymentGatewayRef,
+			PaymentGatewayRef: effectivePaymentRef,
 		})
 		return err
 	})
@@ -344,8 +390,45 @@ func (s *BookingService) ConfirmBookingPayment(ctx context.Context, input ports.
 		}
 	}
 
-	tripSummary := s.buildTripSummary(ctx, trip)
+	tripSummary := s.buildTripSummary(ctx, trip, true)
 	return s.toBookingDTO(booking, tripSummary, nil), nil
+}
+
+// ConfirmMercadoPagoWebhook resuelve el booking_id desde external_reference consultando GET /v1/payments/{id}
+// en Mercado Pago y ejecuta ConfirmBookingPayment de forma idempotente.
+func (s *BookingService) ConfirmMercadoPagoWebhook(ctx context.Context, paymentID string) (*ports.BookingDTO, error) {
+	cleanID := strings.TrimSpace(paymentID)
+	if cleanID == "" || s.settlement == nil {
+		return nil, domain.ErrPaymentFailed
+	}
+
+	verifier, ok := s.settlement.(paymentVerificationSettlement)
+	if !ok {
+		return nil, domain.ErrPaymentFailed
+	}
+
+	verified, err := verifier.VerifyPayment(ctx, cleanID)
+	if err != nil || verified == nil {
+		if err != nil {
+			return nil, err
+		}
+		return nil, domain.ErrPaymentFailed
+	}
+
+	bookingID, err := domain.ParseUUID(verified.ExternalReference)
+	if err != nil {
+		booking, lookupErr := s.bookingRepo.FindByPaymentIntentID(ctx, cleanID)
+		if lookupErr != nil || booking == nil {
+			return nil, domain.ErrBookingNotFound
+		}
+		bookingID = booking.ID
+	}
+
+	return s.ConfirmBookingPayment(ctx, ports.ConfirmBookingPaymentInput{
+		BookingID:         bookingID,
+		PaymentGatewayRef: cleanID,
+		IsWebhook:         true,
+	})
 }
 
 // CancelBooking procesa la cancelación, restituye asientos atómicamente y delega el reembolso de Escrow a SettlementService.
@@ -429,7 +512,8 @@ func (s *BookingService) GetBookingByID(ctx context.Context, bookingID, requesti
 		return nil, domain.ErrUnauthorized
 	}
 
-	tripSummary := s.buildTripSummary(ctx, trip)
+	revealSensitive := booking.Status == domain.BookingStatusConfirmed || booking.Status == domain.BookingStatusCompleted
+	tripSummary := s.buildTripSummary(ctx, trip, revealSensitive)
 	return s.toBookingDTO(booking, tripSummary, nil), nil
 }
 
@@ -445,7 +529,8 @@ func (s *BookingService) ListPassengerBookings(ctx context.Context, passengerID 
 		trip, _ := s.tripRepo.FindByID(ctx, b.TripID)
 		var tripSummary *ports.BookingTripSummary
 		if trip != nil {
-			tripSummary = s.buildTripSummary(ctx, trip)
+			revealSensitive := b.Status == domain.BookingStatusConfirmed || b.Status == domain.BookingStatusCompleted
+			tripSummary = s.buildTripSummary(ctx, trip, revealSensitive)
 		}
 		dtos = append(dtos, s.toBookingDTO(b, tripSummary, nil))
 	}
@@ -453,8 +538,8 @@ func (s *BookingService) ListPassengerBookings(ctx context.Context, passengerID 
 	return dtos, nil
 }
 
-// buildTripSummary construye el resumen contextual del viaje para el DTO.
-func (s *BookingService) buildTripSummary(ctx context.Context, trip *domain.Trip) *ports.BookingTripSummary {
+// buildTripSummary construye el resumen contextual del viaje para el DTO, ocultando apellido y patente antes de confirmar.
+func (s *BookingService) buildTripSummary(ctx context.Context, trip *domain.Trip, revealSensitive bool) *ports.BookingTripSummary {
 	summary := &ports.BookingTripSummary{
 		TripID:           trip.ID,
 		OriginTitle:      trip.OriginTitle,
@@ -466,7 +551,11 @@ func (s *BookingService) buildTripSummary(ctx context.Context, trip *domain.Trip
 	if s.userRepo != nil {
 		driver, _ := s.userRepo.GetByID(ctx, trip.DriverID)
 		if driver != nil {
-			summary.DriverFullName = driver.FullName()
+			if revealSensitive {
+				summary.DriverFullName = driver.FullName()
+			} else {
+				summary.DriverFullName = strings.TrimSpace(driver.FirstName)
+			}
 		}
 	}
 
@@ -475,7 +564,9 @@ func (s *BookingService) buildTripSummary(ctx context.Context, trip *domain.Trip
 		if vehicle != nil {
 			summary.VehicleBrand = vehicle.Brand
 			summary.VehicleModel = vehicle.Model
-			summary.VehiclePlate = vehicle.PlateNumber
+			if revealSensitive {
+				summary.VehiclePlate = vehicle.PlateNumber
+			}
 		}
 	}
 

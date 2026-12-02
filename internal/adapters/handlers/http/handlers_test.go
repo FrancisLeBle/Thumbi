@@ -6,14 +6,20 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
-	"github.com/thumbi/backend/internal/adapters/external/biometrics"
+	"github.com/stretchr/testify/require"
+	adapterCrypto "github.com/thumbi/backend/internal/adapters/external/crypto"
 	"github.com/thumbi/backend/internal/adapters/external/notifier"
 	"github.com/thumbi/backend/internal/adapters/external/oauth"
+	adapterStorage "github.com/thumbi/backend/internal/adapters/external/storage"
 	adapterHttp "github.com/thumbi/backend/internal/adapters/handlers/http"
 	"github.com/thumbi/backend/internal/adapters/handlers/http/middleware"
 	"github.com/thumbi/backend/internal/adapters/repositories/memory"
@@ -22,16 +28,38 @@ import (
 	"github.com/thumbi/backend/internal/core/services"
 )
 
+// validTestPNGBase64 representa una imagen PNG 1x1 válida para validar la detección MIME/magic-bytes del DocumentStorage.
+const validTestPNGBase64 = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+
+type spyEmailSender struct {
+	lastVerifyToken string
+	lastResetToken  string
+	lastRecipient   string
+}
+
+func (s *spyEmailSender) SendVerificationEmail(_ context.Context, toEmail, _, _, rawToken string) error {
+	s.lastRecipient = toEmail
+	s.lastVerifyToken = rawToken
+	return nil
+}
+
+func (s *spyEmailSender) SendPasswordResetEmail(_ context.Context, toEmail, _, _, rawToken string) error {
+	s.lastRecipient = toEmail
+	s.lastResetToken = rawToken
+	return nil
+}
+
 // In-memory mock DB for testing the HTTP layer end-to-end
 type testEnv struct {
 	userRepo       *inMemoryUserRepo
 	kycRepo        *inMemoryKYCRepo
 	vehicleRepo    *inMemoryVehicleRepo
 	sessionRepo    *memory.SessionRepository
+	authTokenRepo  *memory.AuthTokenRepository
+	emailSender    *spyEmailSender
 	authService    adapterHttp.AuthService
 	kycService     adapterHttp.KYCService
 	vehicleService adapterHttp.VehicleService
-	biometrics     *biometrics.MockBiometricsProvider
 	notifier       *notifier.PushNotifier
 	router         http.Handler
 }
@@ -56,8 +84,9 @@ func (r *inMemoryUserRepo) GetByID(ctx context.Context, id uuid.UUID) (*domain.U
 	return u, nil
 }
 func (r *inMemoryUserRepo) GetByEmail(ctx context.Context, email string) (*domain.User, error) {
+	normalized := strings.ToLower(strings.TrimSpace(email))
 	for _, u := range r.users {
-		if u.Email == email {
+		if strings.ToLower(strings.TrimSpace(u.Email)) == normalized {
 			return u, nil
 		}
 	}
@@ -139,17 +168,35 @@ func (r *inMemoryKYCRepo) Create(ctx context.Context, k *domain.KYCVerification)
 func (r *inMemoryKYCRepo) GetByID(ctx context.Context, id uuid.UUID) (*domain.KYCVerification, error) {
 	k, ok := r.kycs[id]
 	if !ok {
-		return nil, domain.ErrUserNotFound
+		return nil, domain.ErrKYCNotFound
 	}
 	return k, nil
 }
 func (r *inMemoryKYCRepo) GetLatestByUserID(ctx context.Context, userID uuid.UUID) (*domain.KYCVerification, error) {
+	var latest *domain.KYCVerification
 	for _, k := range r.kycs {
 		if k.UserID == userID {
-			return k, nil
+			if latest == nil || k.CreatedAt.After(latest.CreatedAt) {
+				latest = k
+			}
 		}
 	}
-	return nil, domain.ErrUserNotFound
+	if latest == nil {
+		return nil, domain.ErrUserNotFound
+	}
+	return latest, nil
+}
+func (r *inMemoryKYCRepo) ListPending(ctx context.Context, limit, offset int) ([]*domain.KYCVerification, error) {
+	res := make([]*domain.KYCVerification, 0)
+	for _, k := range r.kycs {
+		if k.Status == domain.KYCStatusPending || k.Status == domain.KYCStatusPendingManualReview {
+			res = append(res, k)
+		}
+	}
+	sort.Slice(res, func(i, j int) bool {
+		return res[i].CreatedAt.Before(res[j].CreatedAt)
+	})
+	return res, nil
 }
 func (r *inMemoryKYCRepo) Update(ctx context.Context, k *domain.KYCVerification) error {
 	r.kycs[k.ID] = k
@@ -176,16 +223,44 @@ func (r *inMemoryVehicleRepo) GetByID(ctx context.Context, id uuid.UUID) (*domai
 	return v, nil
 }
 func (r *inMemoryVehicleRepo) GetByUserID(ctx context.Context, userID uuid.UUID) (*domain.Vehicle, error) {
+	list, _ := r.ListByUserID(ctx, userID)
+	if len(list) == 0 {
+		return nil, domain.ErrVehicleNotFound
+	}
+	return list[0], nil
+}
+func (r *inMemoryVehicleRepo) ListByUserID(ctx context.Context, userID uuid.UUID) ([]*domain.Vehicle, error) {
+	res := make([]*domain.Vehicle, 0)
 	for _, v := range r.vehicles {
 		if v.UserID == userID {
-			return v, nil
+			res = append(res, v)
 		}
 	}
-	return nil, domain.ErrVehicleNotFound
+	sort.Slice(res, func(i, j int) bool {
+		if res[i].IsActive != res[j].IsActive {
+			return res[i].IsActive
+		}
+		return res[i].CreatedAt.After(res[j].CreatedAt)
+	})
+	return res, nil
+}
+func (r *inMemoryVehicleRepo) ListPending(ctx context.Context, limit, offset int) ([]*domain.Vehicle, error) {
+	res := make([]*domain.Vehicle, 0)
+	for _, v := range r.vehicles {
+		if v.Status == domain.VehicleStatusPendingVerification {
+			res = append(res, v)
+		}
+	}
+	sort.Slice(res, func(i, j int) bool {
+		return res[i].CreatedAt.Before(res[j].CreatedAt)
+	})
+	return res, nil
 }
 func (r *inMemoryVehicleRepo) GetByPlateNumber(ctx context.Context, plate string) (*domain.Vehicle, error) {
+	normalized := strings.ToUpper(strings.ReplaceAll(strings.ReplaceAll(strings.TrimSpace(plate), " ", ""), "-", ""))
 	for _, v := range r.vehicles {
-		if v.PlateNumber == plate {
+		vNorm := strings.ToUpper(strings.ReplaceAll(strings.ReplaceAll(strings.TrimSpace(v.PlateNumber), " ", ""), "-", ""))
+		if vNorm == normalized {
 			return v, nil
 		}
 	}
@@ -195,6 +270,26 @@ func (r *inMemoryVehicleRepo) Update(ctx context.Context, v *domain.Vehicle) err
 	r.vehicles[v.ID] = v
 	return nil
 }
+func (r *inMemoryVehicleRepo) SetActive(ctx context.Context, userID, vehicleID uuid.UUID) ([]*domain.Vehicle, error) {
+	target, ok := r.vehicles[vehicleID]
+	if !ok {
+		return nil, domain.ErrVehicleNotFound
+	}
+	if target.UserID != userID {
+		return nil, domain.ErrForbidden
+	}
+	if target.Status != domain.VehicleStatusApproved {
+		return nil, domain.ErrVehicleNotAvailable
+	}
+	now := time.Now().UTC()
+	for _, v := range r.vehicles {
+		if v.UserID == userID {
+			v.IsActive = v.ID == vehicleID
+			v.UpdatedAt = now
+		}
+	}
+	return r.ListByUserID(ctx, userID)
+}
 
 func setupTestApp() *testEnv {
 	userRepo := newInMemoryUserRepo()
@@ -202,22 +297,36 @@ func setupTestApp() *testEnv {
 	vehicleRepo := newInMemoryVehicleRepo()
 	sessionRepo := memory.NewSessionRepository(0)
 	identityRepo := newInMemoryIdentityRepo()
+	authTokenRepo := memory.NewAuthTokenRepository()
+	emailSender := &spyEmailSender{}
+	passwordHasher := adapterCrypto.NewBcryptHasher(4)
 
 	googleProvider := oauth.NewGoogleOAuthProvider("google-client-id")
 	appleProvider := oauth.NewAppleOAuthProvider("apple-client-id")
 
-	authService := services.NewAuthService(
+	authService := services.NewAuthServiceWithOptions(
 		userRepo,
 		sessionRepo,
 		[]ports.OAuthProvider{googleProvider, appleProvider},
 		identityRepo,
+		services.WithAuthTokenRepository(authTokenRepo),
+		services.WithEmailSender(emailSender),
+		services.WithPasswordHasher(passwordHasher),
+		services.WithAuthAppURL("http://localhost:3000"),
 	)
 
-	bioProvider := biometrics.NewMockBiometricsProvider()
+	docDir := filepath.Join(os.TempDir(), "thumbi-http-test-"+uuid.NewString())
+	docStorage, err := adapterStorage.NewDocumentStorage(adapterStorage.Config{
+		Provider: "local",
+		LocalDir: docDir,
+	})
+	if err != nil {
+		panic(err)
+	}
 	notifierService := notifier.NewPushNotifier()
 
-	kycService := services.NewKYCService(userRepo, kycRepo, bioProvider, notifierService)
-	vehicleService := services.NewVehicleService(userRepo, vehicleRepo, notifierService)
+	kycService := services.NewKYCService(userRepo, kycRepo, docStorage, notifierService)
+	vehicleService := services.NewVehicleService(userRepo, vehicleRepo, docStorage, notifierService)
 
 	authHandler := adapterHttp.NewAuthHandler(authService)
 	kycHandler := adapterHttp.NewKYCHandler(kycService)
@@ -237,13 +346,28 @@ func setupTestApp() *testEnv {
 		kycRepo:        kycRepo,
 		vehicleRepo:    vehicleRepo,
 		sessionRepo:    sessionRepo,
+		authTokenRepo:  authTokenRepo,
+		emailSender:    emailSender,
 		authService:    authService,
 		kycService:     kycService,
 		vehicleService: vehicleService,
-		biometrics:     bioProvider,
 		notifier:       notifierService,
 		router:         router,
 	}
+}
+
+func (e *testEnv) createAdminSession(t *testing.T) (string, uuid.UUID) {
+	t.Helper()
+	adminID := domain.NewUUIDv7()
+	admin := domain.NewEmailUser(adminID, "admin@thumbi.test", "Admin", "Thumbi", "+5491100000000", "hash")
+	admin.Role = domain.RoleAdmin
+	admin.EmailVerified = true
+	require.NoError(t, e.userRepo.Create(context.Background(), admin))
+
+	token := "admin-session-" + domain.NewUUIDv7().String()
+	sess := domain.NewSession(domain.NewUUIDv7(), adminID, token, "test-agent", "127.0.0.1")
+	require.NoError(t, e.sessionRepo.Save(context.Background(), sess, domain.SessionTTL))
+	return token, adminID
 }
 
 func TestHTTP_SocialLogin_And_TTL20Minutes(t *testing.T) {
@@ -304,65 +428,92 @@ func TestHTTP_SocialLogin_And_TTL20Minutes(t *testing.T) {
 	assert.Equal(t, http.StatusUnauthorized, wMeAfterLogout.Code)
 }
 
-func TestHTTP_KYC_Max3Retries_Flow(t *testing.T) {
+func TestHTTP_ManualKYC_AdminRBAC_And_ResubmitFlow(t *testing.T) {
 	env := setupTestApp()
 
-	// Autenticar usuario
-	body, _ := json.Marshal(map[string]string{
-		"provider": "GOOGLE",
-		"id_token": "mock-google-carlos",
+	// 1. Registrar usuario con email (sin verificar) -> KYC debe responder 403 EMAIL_NOT_VERIFIED
+	regBody, _ := json.Marshal(map[string]string{
+		"email":      "kyc.user@example.com",
+		"password":   "ThumbiPass2026!",
+		"first_name": "Carlos",
+		"last_name":  "Gomez",
+		"phone":      "+5491155551111",
 	})
-	req := httptest.NewRequest(http.MethodPost, "/v1/auth/social-login", bytes.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	w := httptest.NewRecorder()
-	env.router.ServeHTTP(w, req)
+	reqReg := httptest.NewRequest(http.MethodPost, "/v1/auth/register", bytes.NewReader(regBody))
+	reqReg.Header.Set("Content-Type", "application/json")
+	wReg := httptest.NewRecorder()
+	env.router.ServeHTTP(wReg, reqReg)
+	require.Equal(t, http.StatusCreated, wReg.Code)
 
-	var res map[string]interface{}
-	_ = json.Unmarshal(w.Body.Bytes(), &res)
-	token := res["access_token"].(string)
-
-	// Enviar 1er intento fallido
-	env.biometrics.SetForcedFailure(true, "Liveness no superado")
+	var regRes map[string]interface{}
+	require.NoError(t, json.Unmarshal(wReg.Body.Bytes(), &regRes))
+	token := regRes["access_token"].(string)
 
 	kycPayload, _ := json.Marshal(map[string]string{
 		"document_type":      "DNI",
 		"document_number":    "34123456",
-		"front_image_base64": "front_data",
-		"back_image_base64":  "back_data",
-		"selfie_3d_base64":   "selfie_data",
+		"front_image_base64": validTestPNGBase64,
+		"back_image_base64":  validTestPNGBase64,
+		"selfie_3d_base64":   validTestPNGBase64,
 	})
 
-	// Intento 1
-	reqK1 := httptest.NewRequest(http.MethodPost, "/v1/kyc/submit", bytes.NewReader(kycPayload))
-	reqK1.Header.Set("Authorization", "Bearer "+token)
-	wK1 := httptest.NewRecorder()
-	env.router.ServeHTTP(wK1, reqK1)
-	assert.Equal(t, http.StatusUnprocessableEntity, wK1.Code)
+	reqBlocked := httptest.NewRequest(http.MethodPost, "/v1/kyc/submit", bytes.NewReader(kycPayload))
+	reqBlocked.Header.Set("Authorization", "Bearer "+token)
+	wBlocked := httptest.NewRecorder()
+	env.router.ServeHTTP(wBlocked, reqBlocked)
+	assert.Equal(t, http.StatusForbidden, wBlocked.Code)
 
-	// Intento 2
-	reqK2 := httptest.NewRequest(http.MethodPost, "/v1/kyc/submit", bytes.NewReader(kycPayload))
-	reqK2.Header.Set("Authorization", "Bearer "+token)
-	wK2 := httptest.NewRecorder()
-	env.router.ServeHTTP(wK2, reqK2)
-	assert.Equal(t, http.StatusUnprocessableEntity, wK2.Code)
+	// 2. Verificar correo y enviar KYC -> 201 PENDING_MANUAL_REVIEW
+	verifyBody, _ := json.Marshal(map[string]string{"token": env.emailSender.lastVerifyToken})
+	reqVerify := httptest.NewRequest(http.MethodPost, "/v1/auth/verify-email", bytes.NewReader(verifyBody))
+	reqVerify.Header.Set("Content-Type", "application/json")
+	wVerify := httptest.NewRecorder()
+	env.router.ServeHTTP(wVerify, reqVerify)
+	require.Equal(t, http.StatusOK, wVerify.Code)
 
-	// Intento 3 (RF-09: supera reintentos -> PENDING_MANUAL_REVIEW)
-	reqK3 := httptest.NewRequest(http.MethodPost, "/v1/kyc/submit", bytes.NewReader(kycPayload))
-	reqK3.Header.Set("Authorization", "Bearer "+token)
-	wK3 := httptest.NewRecorder()
-	env.router.ServeHTTP(wK3, reqK3)
+	reqSubmit := httptest.NewRequest(http.MethodPost, "/v1/kyc/submit", bytes.NewReader(kycPayload))
+	reqSubmit.Header.Set("Authorization", "Bearer "+token)
+	wSubmit := httptest.NewRecorder()
+	env.router.ServeHTTP(wSubmit, reqSubmit)
+	require.Equal(t, http.StatusCreated, wSubmit.Code)
 
-	assert.Equal(t, http.StatusUnprocessableEntity, wK3.Code)
-	var kycRes map[string]interface{}
-	_ = json.Unmarshal(wK3.Body.Bytes(), &kycRes)
-	assert.Equal(t, "PENDING_MANUAL_REVIEW", kycRes["code"])
-	assert.Equal(t, false, kycRes["can_retry"])
+	var submitRes map[string]interface{}
+	require.NoError(t, json.Unmarshal(wSubmit.Body.Bytes(), &submitRes))
+	assert.Equal(t, "PENDING_MANUAL_REVIEW", submitRes["status"])
+	kycID := submitRes["kyc_id"].(string)
+
+	// 3. Usuario no-admin intentando listar o resolver -> 403 Forbidden
+	reqNonAdmin := httptest.NewRequest(http.MethodGet, "/v1/admin/kyc/pending", nil)
+	reqNonAdmin.Header.Set("Authorization", "Bearer "+token)
+	wNonAdmin := httptest.NewRecorder()
+	env.router.ServeHTTP(wNonAdmin, reqNonAdmin)
+	assert.Equal(t, http.StatusForbidden, wNonAdmin.Code)
+
+	// 4. Admin aprueba -> status APPROVED
+	adminToken, _ := env.createAdminSession(t)
+	reqList := httptest.NewRequest(http.MethodGet, "/v1/admin/kyc/pending", nil)
+	reqList.Header.Set("Authorization", "Bearer "+adminToken)
+	wList := httptest.NewRecorder()
+	env.router.ServeHTTP(wList, reqList)
+	require.Equal(t, http.StatusOK, wList.Code)
+
+	approveBody, _ := json.Marshal(map[string]interface{}{"approved": true})
+	reqApprove := httptest.NewRequest(http.MethodPost, "/v1/admin/kyc/"+kycID+"/resolve", bytes.NewReader(approveBody))
+	reqApprove.Header.Set("Authorization", "Bearer "+adminToken)
+	reqApprove.Header.Set("Content-Type", "application/json")
+	wApprove := httptest.NewRecorder()
+	env.router.ServeHTTP(wApprove, reqApprove)
+	require.Equal(t, http.StatusOK, wApprove.Code)
+
+	var approveRes map[string]interface{}
+	require.NoError(t, json.Unmarshal(wApprove.Body.Bytes(), &approveRes))
+	assert.Equal(t, "APPROVED", approveRes["status"])
 }
 
-func TestHTTP_VehicleRegistration_And_Rejection_RetainsPassenger(t *testing.T) {
+func TestHTTP_VehicleRegistration_AdminAndWebhook_And_ActiveSwitching(t *testing.T) {
 	env := setupTestApp()
 
-	// 1. Crear usuario
+	// 1. Crear usuario social (email ya verificado por OAuth)
 	body, _ := json.Marshal(map[string]string{
 		"provider": "APPLE",
 		"id_token": "mock-apple-marta",
@@ -370,9 +521,10 @@ func TestHTTP_VehicleRegistration_And_Rejection_RetainsPassenger(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/v1/auth/social-login", bytes.NewReader(body))
 	w := httptest.NewRecorder()
 	env.router.ServeHTTP(w, req)
+	require.Equal(t, http.StatusCreated, w.Code)
 
 	var res map[string]interface{}
-	_ = json.Unmarshal(w.Body.Bytes(), &res)
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &res))
 	token := res["access_token"].(string)
 	userMap := res["user"].(map[string]interface{})
 	userID := userMap["id"].(string)
@@ -385,8 +537,9 @@ func TestHTTP_VehicleRegistration_And_Rejection_RetainsPassenger(t *testing.T) {
 		"plate_number":          "AF111GG",
 		"color":                 "Rojo",
 		"seat_capacity":         4,
-		"driver_license_base64": "license_b64",
-		"vehicle_cedula_base64": "cedula_b64",
+		"driver_license_base64": validTestPNGBase64,
+		"vehicle_cedula_base64": validTestPNGBase64,
+		"insurance_base64":      validTestPNGBase64,
 	})
 
 	reqV1 := httptest.NewRequest(http.MethodPost, "/v1/vehicles/register", bytes.NewReader(vehPayload))
@@ -395,33 +548,52 @@ func TestHTTP_VehicleRegistration_And_Rejection_RetainsPassenger(t *testing.T) {
 	env.router.ServeHTTP(wV1, reqV1)
 	assert.Equal(t, http.StatusForbidden, wV1.Code)
 
-	// 3. Aprobar KYC exitosamente
-	env.biometrics.SetForcedFailure(false, "")
+	// 3. Enviar KYC y aprobarlo como ADMIN
 	kycPayload, _ := json.Marshal(map[string]string{
 		"document_type":      "DNI",
 		"document_number":    "34123456",
-		"front_image_base64": "front_data",
-		"back_image_base64":  "back_data",
-		"selfie_3d_base64":   "selfie_data",
+		"front_image_base64": validTestPNGBase64,
+		"back_image_base64":  validTestPNGBase64,
+		"selfie_3d_base64":   validTestPNGBase64,
 	})
 	reqK := httptest.NewRequest(http.MethodPost, "/v1/kyc/submit", bytes.NewReader(kycPayload))
 	reqK.Header.Set("Authorization", "Bearer "+token)
 	wK := httptest.NewRecorder()
 	env.router.ServeHTTP(wK, reqK)
-	assert.Equal(t, http.StatusOK, wK.Code)
+	require.Equal(t, http.StatusCreated, wK.Code)
 
-	// 4. Registrar vehículo con KYC aprobado -> 201 Created (PENDING_VERIFICATION)
+	var kycSubmitRes map[string]interface{}
+	require.NoError(t, json.Unmarshal(wK.Body.Bytes(), &kycSubmitRes))
+	kycID := kycSubmitRes["kyc_id"].(string)
+
+	adminToken, _ := env.createAdminSession(t)
+	approveKYCBody, _ := json.Marshal(map[string]interface{}{"approved": true})
+	reqAdminApproveKYC := httptest.NewRequest(http.MethodPost, "/v1/admin/kyc/"+kycID+"/resolve", bytes.NewReader(approveKYCBody))
+	reqAdminApproveKYC.Header.Set("Authorization", "Bearer "+adminToken)
+	wAdminApproveKYC := httptest.NewRecorder()
+	env.router.ServeHTTP(wAdminApproveKYC, reqAdminApproveKYC)
+	require.Equal(t, http.StatusOK, wAdminApproveKYC.Code)
+
+	// 4. Registrar vehículo con KYC aprobado -> 201 Created (PENDING_VERIFICATION, is_active=false)
 	reqV2 := httptest.NewRequest(http.MethodPost, "/v1/vehicles/register", bytes.NewReader(vehPayload))
 	reqV2.Header.Set("Authorization", "Bearer "+token)
 	wV2 := httptest.NewRecorder()
 	env.router.ServeHTTP(wV2, reqV2)
-	assert.Equal(t, http.StatusCreated, wV2.Code)
+	require.Equal(t, http.StatusCreated, wV2.Code)
 
 	var vehRes map[string]interface{}
-	_ = json.Unmarshal(wV2.Body.Bytes(), &vehRes)
+	require.NoError(t, json.Unmarshal(wV2.Body.Bytes(), &vehRes))
 	assert.Equal(t, "PENDING_VERIFICATION", vehRes["status"])
 	vehData := vehRes["vehicle"].(map[string]interface{})
 	vehID := vehData["id"].(string)
+	assert.Equal(t, false, vehData["is_active"])
+
+	// 4.1 Intentar activar un vehículo aún pendiente -> 400 VEHICLE_NOT_APPROVED
+	reqActivatePending := httptest.NewRequest(http.MethodPost, "/v1/vehicles/"+vehID+"/active", nil)
+	reqActivatePending.Header.Set("Authorization", "Bearer "+token)
+	wActivatePending := httptest.NewRecorder()
+	env.router.ServeHTTP(wActivatePending, reqActivatePending)
+	assert.Equal(t, http.StatusBadRequest, wActivatePending.Code)
 
 	// 5. Simular dictamen asíncrono de rechazo (RF-12, RF-13)
 	resolPayload, _ := json.Marshal(map[string]interface{}{
@@ -435,7 +607,7 @@ func TestHTTP_VehicleRegistration_And_Rejection_RetainsPassenger(t *testing.T) {
 	env.router.ServeHTTP(wAnon, reqAnon)
 	assert.Equal(t, http.StatusUnauthorized, wAnon.Code, "Llamada anónima al webhook debe ser rechazada")
 
-	// 5.2 Llamada con firma HMAC válida del proveedor de revisión -> 200 OK
+	// 5.2 Llamada con firma HMAC válida -> 200 OK
 	reqRes := httptest.NewRequest(http.MethodPost, "/v1/vehicles/"+vehID+"/resolution", bytes.NewReader(resolPayload))
 	sig := middleware.ComputeWebhookSignature(resolPayload, testWebhookSecret)
 	reqRes.Header.Set(middleware.HeaderWebhookSignature, "sha256="+sig)
@@ -445,9 +617,105 @@ func TestHTTP_VehicleRegistration_And_Rejection_RetainsPassenger(t *testing.T) {
 
 	// 6. Validar que el usuario retiene 100% capacidad como pasajero (RF-13)
 	user, err := env.userRepo.GetByID(context.Background(), uuid.MustParse(userID))
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	assert.Equal(t, domain.RolePassenger, user.Role)
 	assert.False(t, user.IsDriverActive)
 	assert.True(t, user.CanBookRides(), "RF-13: Retiene capacidad para buscar y reservar viajes")
 	assert.False(t, user.CanPublishRides(), "Bloqueada la creación de viajes como conductor")
+}
+
+func TestHTTP_EmailAuth_RegisterLoginVerifyResetAndChangePassword(t *testing.T) {
+	env := setupTestApp()
+
+	// 1. Register
+	regBody, _ := json.Marshal(map[string]string{
+		"email":      "ana.lopez@example.com",
+		"password":   "ThumbiPass2026!",
+		"first_name": "Ana",
+		"last_name":  "López",
+		"phone":      "+5491144445555",
+	})
+	reqReg := httptest.NewRequest(http.MethodPost, "/v1/auth/register", bytes.NewReader(regBody))
+	reqReg.Header.Set("Content-Type", "application/json")
+	wReg := httptest.NewRecorder()
+	env.router.ServeHTTP(wReg, reqReg)
+	require.Equal(t, http.StatusCreated, wReg.Code)
+
+	var regRes map[string]interface{}
+	require.NoError(t, json.Unmarshal(wReg.Body.Bytes(), &regRes))
+	accessToken := regRes["access_token"].(string)
+	assert.NotEmpty(t, accessToken)
+	assert.Equal(t, true, regRes["verification_email_sent"])
+	require.NotEmpty(t, env.emailSender.lastVerifyToken)
+
+	// 2. Resend verification & Verify email with newest token
+	reqResend := httptest.NewRequest(http.MethodPost, "/v1/auth/resend-verification", nil)
+	reqResend.Header.Set("Authorization", "Bearer "+accessToken)
+	wResend := httptest.NewRecorder()
+	env.router.ServeHTTP(wResend, reqResend)
+	assert.Equal(t, http.StatusOK, wResend.Code)
+
+	verifyBody, _ := json.Marshal(map[string]string{"token": env.emailSender.lastVerifyToken})
+	reqVerify := httptest.NewRequest(http.MethodPost, "/v1/auth/verify-email", bytes.NewReader(verifyBody))
+	reqVerify.Header.Set("Content-Type", "application/json")
+	wVerify := httptest.NewRecorder()
+	env.router.ServeHTTP(wVerify, reqVerify)
+	require.Equal(t, http.StatusOK, wVerify.Code)
+
+	// Replay del token debe fallar (single-use)
+	reqVerifyReplay := httptest.NewRequest(http.MethodPost, "/v1/auth/verify-email", bytes.NewReader(verifyBody))
+	reqVerifyReplay.Header.Set("Content-Type", "application/json")
+	wVerifyReplay := httptest.NewRecorder()
+	env.router.ServeHTTP(wVerifyReplay, reqVerifyReplay)
+	assert.Equal(t, http.StatusBadRequest, wVerifyReplay.Code)
+
+	// 3. ChangePassword con contraseña actual errónea -> 400 (no 401)
+	badChangeBody, _ := json.Marshal(map[string]string{
+		"current_password": "IncorrectPassword!",
+		"new_password":     "NewStrongPass2026!",
+	})
+	reqBadChange := httptest.NewRequest(http.MethodPost, "/v1/auth/change-password", bytes.NewReader(badChangeBody))
+	reqBadChange.Header.Set("Authorization", "Bearer "+accessToken)
+	reqBadChange.Header.Set("Content-Type", "application/json")
+	wBadChange := httptest.NewRecorder()
+	env.router.ServeHTTP(wBadChange, reqBadChange)
+	assert.Equal(t, http.StatusBadRequest, wBadChange.Code)
+
+	// 4. ForgotPassword (anti-enumeración + envío real para usuario existente)
+	forgotBody, _ := json.Marshal(map[string]string{"email": "ana.lopez@example.com"})
+	reqForgot := httptest.NewRequest(http.MethodPost, "/v1/auth/forgot-password", bytes.NewReader(forgotBody))
+	reqForgot.Header.Set("Content-Type", "application/json")
+	wForgot := httptest.NewRecorder()
+	env.router.ServeHTTP(wForgot, reqForgot)
+	require.Equal(t, http.StatusOK, wForgot.Code)
+	require.NotEmpty(t, env.emailSender.lastResetToken)
+
+	// 5. ResetPassword revoca sesiones activas y actualiza la contraseña
+	resetBody, _ := json.Marshal(map[string]string{
+		"token":        env.emailSender.lastResetToken,
+		"new_password": "ResetThumbi2026!",
+	})
+	reqReset := httptest.NewRequest(http.MethodPost, "/v1/auth/reset-password", bytes.NewReader(resetBody))
+	reqReset.Header.Set("Content-Type", "application/json")
+	wReset := httptest.NewRecorder()
+	env.router.ServeHTTP(wReset, reqReset)
+	require.Equal(t, http.StatusOK, wReset.Code)
+
+	// La sesión anterior quedó revocada -> 401
+	reqOldSession := httptest.NewRequest(http.MethodGet, "/v1/auth/me", nil)
+	reqOldSession.Header.Set("Authorization", "Bearer "+accessToken)
+	wOldSession := httptest.NewRecorder()
+	env.router.ServeHTTP(wOldSession, reqOldSession)
+	assert.Equal(t, http.StatusUnauthorized, wOldSession.Code)
+
+	// Login con la nueva contraseña -> 200 OK
+	loginBody, _ := json.Marshal(map[string]string{
+		"email":    "ana.lopez@example.com",
+		"password": "ResetThumbi2026!",
+	})
+	reqLogin := httptest.NewRequest(http.MethodPost, "/v1/auth/login", bytes.NewReader(loginBody))
+	reqLogin.Header.Set("Content-Type", "application/json")
+	wLogin := httptest.NewRecorder()
+	env.router.ServeHTTP(wLogin, reqLogin)
+	require.Equal(t, http.StatusOK, wLogin.Code)
 }

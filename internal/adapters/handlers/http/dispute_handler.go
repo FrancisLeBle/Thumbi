@@ -19,6 +19,7 @@ type DisputeService interface {
 	ResolveDispute(ctx context.Context, input ports.ResolveDisputeInput) (*ports.DisputeDTO, error)
 	GetDisputeByID(ctx context.Context, disputeID uuid.UUID) (*ports.DisputeDTO, error)
 	ListDisputes(ctx context.Context, limit, offset int) ([]*ports.DisputeDTO, error)
+	ListUserDisputes(ctx context.Context, userID uuid.UUID, limit, offset int) ([]*ports.DisputeDTO, error)
 }
 
 // DisputeHandler gestiona los endpoints relacionados con la apertura y arbitraje de disputas
@@ -239,13 +240,12 @@ func (h *DisputeHandler) ResolveDispute(c *gin.Context) {
 	c.JSON(http.StatusOK, toDisputeResponse(resolved))
 }
 
-// ListDisputes lista las disputas con soporte de paginación (limit/offset o page) para soporte y mediación
+// ListDisputes lista las disputas paginadas (todas para ADMIN; solo donde participa para el resto de usuarios)
 // GET /v1/disputes ó GET /api/v1/disputes
 func (h *DisputeHandler) ListDisputes(c *gin.Context) {
-	// Solo administradores pueden listar el repositorio global de disputas
-	userRole, hasRole := middleware.GetUserRole(c)
-	if !hasRole || (userRole != domain.RoleAdmin && userRole != domain.UserRoleAdmin) {
-		RespondForbidden(c, "acceso denegado: permisos insuficientes para listar disputas", "FORBIDDEN")
+	currentUserID, exists := middleware.GetUserID(c)
+	if !exists {
+		RespondUnauthorized(c, "usuario no autenticado", "UNAUTHORIZED")
 		return
 	}
 
@@ -267,7 +267,16 @@ func (h *DisputeHandler) ListDisputes(c *gin.Context) {
 		}
 	}
 
-	disputes, err := h.disputeService.ListDisputes(c.Request.Context(), limit, offset)
+	userRole, _ := middleware.GetUserRole(c)
+	var (
+		disputes []*ports.DisputeDTO
+		err      error
+	)
+	if userRole == domain.RoleAdmin || userRole == domain.UserRoleAdmin {
+		disputes, err = h.disputeService.ListDisputes(c.Request.Context(), limit, offset)
+	} else {
+		disputes, err = h.disputeService.ListUserDisputes(c.Request.Context(), currentUserID, limit, offset)
+	}
 	if err != nil {
 		respondError(c, err)
 		return

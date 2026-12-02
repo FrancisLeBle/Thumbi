@@ -394,6 +394,14 @@ export const ARGENTINA_LOCATIONS: LocationOption[] = [
     lng: -60.5238,
   },
   {
+    id: 'er-gualeguaychu',
+    label: 'Gualeguaychú (Terminal / Costanera)',
+    city: 'Gualeguaychú',
+    province: 'Entre Ríos',
+    lat: -33.0094,
+    lng: -58.5172,
+  },
+  {
     id: 'mis-posadas',
     label: 'Posadas',
     city: 'Posadas',

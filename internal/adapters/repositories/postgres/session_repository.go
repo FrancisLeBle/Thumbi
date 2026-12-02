@@ -108,6 +108,20 @@ func (r *PostgresSessionRepository) Delete(ctx context.Context, sessionID uuid.U
 	return nil
 }
 
+// DeleteByUserID revoca todas las sesiones activas pertenecientes a un usuario.
+func (r *PostgresSessionRepository) DeleteByUserID(ctx context.Context, userID uuid.UUID) error {
+	if userID == uuid.Nil {
+		return nil
+	}
+
+	query := `DELETE FROM sessions WHERE user_id = $1`
+	if _, err := executor(ctx, r.db).Exec(ctx, query, userID); err != nil {
+		return fmt.Errorf("error al revocar sesiones del usuario en PostgreSQL: %w", err)
+	}
+
+	return nil
+}
+
 // PurgeExpired elimina en PostgreSQL lotes acotados de sesiones expiradas mediante FOR UPDATE SKIP LOCKED
 // para evitar contención de bloqueos entre múltiples réplicas ejecutando limpieza concurrente.
 func (r *PostgresSessionRepository) PurgeExpired(ctx context.Context) (int64, error) {

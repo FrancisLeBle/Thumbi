@@ -173,8 +173,9 @@ func TestBookingService_CreateBooking(t *testing.T) {
 		assert.Equal(t, expectedAmount, res.TotalPrice)
 		assert.NotNil(t, res.PaymentIntent)
 		assert.Equal(t, "pi_test_123456", res.PaymentIntent.GatewayRef)
-		assert.Equal(t, "Carlos Gomez", res.TripSummary.DriverFullName)
+		assert.Equal(t, "Carlos", res.TripSummary.DriverFullName)
 		assert.Equal(t, "Toyota", res.TripSummary.VehicleBrand)
+		assert.Empty(t, res.TripSummary.VehiclePlate)
 
 		tripRepo.AssertExpectations(t)
 		bookingRepo.AssertExpectations(t)
@@ -443,7 +444,7 @@ func TestBookingService_ConfirmBookingPayment(t *testing.T) {
 		})).Return(nil)
 		notifier.On("SendResolutionNotification", ctx, mock.Anything).Return(nil)
 		userRepo.On("GetByID", ctx, testDriverID).Return(&domain.User{FirstName: "Carlos", LastName: "Gomez"}, nil)
-		vehicleRepo.On("GetByID", ctx, testVehicleID).Return(nil, nil)
+		vehicleRepo.On("GetByID", ctx, testVehicleID).Return(&domain.Vehicle{Brand: "Toyota", Model: "Corolla", PlateNumber: "AA123BB"}, nil)
 
 		settlement := services.NewSettlementService(escrowRepo, gateway)
 		service := services.NewBookingService(bookingRepo, tripRepo, userRepo, vehicleRepo, settlement, notifier)
@@ -457,6 +458,8 @@ func TestBookingService_ConfirmBookingPayment(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, domain.BookingStatusConfirmed, res.Status)
 		assert.NotNil(t, res.ConfirmedAt)
+		assert.Equal(t, "Carlos Gomez", res.TripSummary.DriverFullName)
+		assert.Equal(t, "AA123BB", res.TripSummary.VehiclePlate)
 
 		gateway.AssertExpectations(t)
 		escrowRepo.AssertExpectations(t)
@@ -1139,6 +1142,119 @@ func TestBookingService_CancelBooking(t *testing.T) {
 		txManager.AssertExpectations(t)
 		bookingRepo.AssertExpectations(t)
 		tripRepo.AssertExpectations(t)
+	})
+}
+
+func TestBookingService_MercadoPagoVerification(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("ConfirmMercadoPagoWebhook verifica pago en pasarela, actualiza payment_intent_id al payment_id real y fondea Escrow", func(t *testing.T) {
+		tripRepo := new(MockTripRepository)
+		bookingRepo := new(MockBookingRepository)
+		escrowRepo := new(MockEscrowRepository)
+		userRepo := new(MockUserRepository)
+		vehicleRepo := new(MockVehicleRepository)
+		gateway := new(MockVerifyingPaymentGateway)
+		notifier := new(MockNotifier)
+		txManager := new(MockTransactionManager)
+
+		bookingID := uuid.MustParse("01960000-0000-7000-8000-000000000771")
+		prefID := "pref_mp_123"
+		mpPaymentID := "9876543210"
+		booking, _ := domain.NewBooking(domain.BookingParams{
+			ID:              bookingID,
+			TripID:          testTripID,
+			PassengerID:     testPassengerID,
+			DriverID:        testDriverID,
+			SeatsBooked:     2,
+			Currency:        domain.CurrencyARS,
+			UnitPrice:       domain.MoneyFromCents(150000, domain.CurrencyARS),
+			PaymentIntentID: &prefID,
+			TTL:             15 * time.Minute,
+		})
+		trip := createTestTrip(testDriverID, 2, 48)
+
+		verified := &ports.VerifiedPayment{
+			PaymentID:         mpPaymentID,
+			PreferenceID:      prefID,
+			ExternalReference: bookingID.String(),
+			Status:            "approved",
+			Amount:            booking.TotalPrice,
+			Currency:          domain.CurrencyARS,
+			Approved:          true,
+		}
+
+		gateway.On("VerifyPayment", ctx, mpPaymentID).Return(verified, nil)
+		bookingRepo.On("FindByID", ctx, bookingID).Return(booking, nil)
+		tripRepo.On("FindByID", ctx, testTripID).Return(trip, nil)
+		txManager.On("WithinTransaction", ctx).Return(nil)
+		bookingRepo.On("UpdatePaymentIntent", mock.Anything, bookingID, mpPaymentID).Return(nil)
+		bookingRepo.On("UpdateStatus", mock.Anything, bookingID, domain.BookingStatusConfirmed, (*string)(nil)).Return(nil)
+		escrowRepo.On("CreateEscrow", mock.Anything, mock.MatchedBy(func(e *domain.EscrowTransaction) bool {
+			return e.PaymentGatewayRef == mpPaymentID && e.BookingID == bookingID
+		})).Return(nil)
+		notifier.On("SendResolutionNotification", ctx, mock.Anything).Return(nil)
+		userRepo.On("GetByID", ctx, testDriverID).Return(&domain.User{FirstName: "Carlos", LastName: "Gomez"}, nil)
+		vehicleRepo.On("GetByID", ctx, testVehicleID).Return(nil, nil)
+
+		settlement := services.NewSettlementService(escrowRepo, gateway, txManager)
+		service := services.NewBookingService(bookingRepo, tripRepo, userRepo, vehicleRepo, settlement, notifier, txManager)
+
+		res, err := service.ConfirmMercadoPagoWebhook(ctx, mpPaymentID)
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		assert.Equal(t, domain.BookingStatusConfirmed, res.Status)
+		require.NotNil(t, res.PaymentIntentID)
+		assert.Equal(t, mpPaymentID, *res.PaymentIntentID)
+
+		gateway.AssertExpectations(t)
+		bookingRepo.AssertExpectations(t)
+		escrowRepo.AssertExpectations(t)
+	})
+
+	t.Run("ConfirmBookingPayment rechaza pago verificado con monto inferior al TotalPrice de la reserva", func(t *testing.T) {
+		tripRepo := new(MockTripRepository)
+		bookingRepo := new(MockBookingRepository)
+		escrowRepo := new(MockEscrowRepository)
+		userRepo := new(MockUserRepository)
+		vehicleRepo := new(MockVehicleRepository)
+		gateway := new(MockVerifyingPaymentGateway)
+		notifier := new(MockNotifier)
+
+		bookingID := uuid.MustParse("01960000-0000-7000-8000-000000000772")
+		prefID := "pref_mp_short"
+		booking, _ := domain.NewBooking(domain.BookingParams{
+			ID:              bookingID,
+			TripID:          testTripID,
+			PassengerID:     testPassengerID,
+			DriverID:        testDriverID,
+			SeatsBooked:     2,
+			Currency:        domain.CurrencyARS,
+			UnitPrice:       domain.MoneyFromCents(150000, domain.CurrencyARS),
+			PaymentIntentID: &prefID,
+			TTL:             15 * time.Minute,
+		})
+
+		gateway.On("VerifyPayment", ctx, "555666").Return(&ports.VerifiedPayment{
+			PaymentID:         "555666",
+			ExternalReference: bookingID.String(),
+			Status:            "approved",
+			Amount:            domain.MoneyFromCents(1000, domain.CurrencyARS),
+			Currency:          domain.CurrencyARS,
+			Approved:          true,
+		}, nil)
+		bookingRepo.On("FindByID", ctx, bookingID).Return(booking, nil)
+
+		settlement := services.NewSettlementService(escrowRepo, gateway)
+		service := services.NewBookingService(bookingRepo, tripRepo, userRepo, vehicleRepo, settlement, notifier)
+
+		res, err := service.ConfirmBookingPayment(ctx, ports.ConfirmBookingPaymentInput{
+			BookingID:         bookingID,
+			RequestingUserID:  testPassengerID,
+			PaymentGatewayRef: "555666",
+		})
+		assert.Nil(t, res)
+		assert.ErrorIs(t, err, domain.ErrPaymentFailed)
 	})
 }
 

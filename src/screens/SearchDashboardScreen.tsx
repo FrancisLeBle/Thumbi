@@ -1,4 +1,4 @@
-import React, { useContext, useState } from 'react';
+import React, { useCallback, useContext, useEffect, useState } from 'react';
 import {
   MapPin,
   Calendar,
@@ -12,9 +12,14 @@ import {
   CheckCircle2,
 } from 'lucide-react';
 import { BottomNav, BottomNavTab } from '../components/BottomNav';
+import { NotificationsModal } from '../components/NotificationsModal';
 import { UserContext } from '../context/UserContext';
 import { useToast } from '../context/ToastContext';
-import { hasValidAuthToken } from '../services/apiClient';
+import { ApiClientError, hasValidAuthToken } from '../services/apiClient';
+import { userService } from '../services/userService';
+import { getErrorMessage } from '../utils/errorHelpers';
+import { getTodayLocalDate } from '../utils/dateHelpers';
+import type { NotificationItem } from '../types';
 
 export interface SearchQueryParams {
   origin: string;
@@ -50,15 +55,75 @@ export const SearchDashboardScreen: React.FC<SearchDashboardScreenProps> = ({
 
   const [origin, setOrigin] = useState<string>('Palermo');
   const [destination, setDestination] = useState<string>('Pilar');
-  const [date, setDate] = useState<string>('2026-09-17');
+  const [date, setDate] = useState<string>(() => getTodayLocalDate());
   const [seats, setSeats] = useState<number>(1);
   const [activeNavTab, setActiveNavTab] = useState<BottomNavTab>('home');
+  const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+  const [unreadNotificationsCount, setUnreadNotificationsCount] = useState<number>(0);
+  const [isNotificationsModalOpen, setIsNotificationsModalOpen] = useState<boolean>(false);
+  const [isLoadingNotifications, setIsLoadingNotifications] = useState<boolean>(false);
+  const [notificationsError, setNotificationsError] = useState<string | null>(null);
+
+  const fetchNotifications = useCallback(async () => {
+    if (!hasActiveAuth) {
+      setNotifications([]);
+      setUnreadNotificationsCount(0);
+      return;
+    }
+    setIsLoadingNotifications(true);
+    setNotificationsError(null);
+    try {
+      const res = await userService.listNotifications(25, 0);
+      setNotifications(res.items);
+      setUnreadNotificationsCount(res.unreadCount);
+    } catch (err: unknown) {
+      const msg =
+        err instanceof ApiClientError
+          ? getErrorMessage(err.code, err.message)
+          : 'No pudimos cargar tus notificaciones.';
+      setNotificationsError(msg);
+    } finally {
+      setIsLoadingNotifications(false);
+    }
+  }, [hasActiveAuth]);
+
+  useEffect(() => {
+    void fetchNotifications();
+  }, [fetchNotifications]);
+
+  const handleMarkNotificationRead = async (notificationId: string) => {
+    const prevItems = notifications;
+    const prevUnread = unreadNotificationsCount;
+    const target = notifications.find((n) => n.id === notificationId);
+    if (!target || target.isRead) return;
+
+    setNotifications((items) =>
+      items.map((item) =>
+        item.id === notificationId
+          ? { ...item, isRead: true, readAt: new Date().toISOString() }
+          : item
+      )
+    );
+    setUnreadNotificationsCount((count) => Math.max(0, count - 1));
+
+    try {
+      await userService.markNotificationRead(notificationId);
+    } catch (err: unknown) {
+      setNotifications(prevItems);
+      setUnreadNotificationsCount(prevUnread);
+      const msg =
+        err instanceof ApiClientError
+          ? getErrorMessage(err.code, err.message)
+          : 'No se pudo marcar la notificación como leída.';
+      showToast(msg, 'error');
+    }
+  };
 
   const frequentRoutes = [
-    { id: '1', origin: 'Palermo', destination: 'Pilar', label: 'Palermo → Pilar', subtitle: 'Km 50 / Parque Ind.' },
-    { id: '2', origin: 'Córdoba', destination: 'Carlos Paz', label: 'Córdoba → Carlos Paz', subtitle: 'Ruta 20' },
-    { id: '3', origin: 'Rosario', destination: 'Funes', label: 'Rosario → Funes', subtitle: 'Ruta 9' },
-    { id: '4', origin: 'Belgrano', destination: 'Nordelta', label: 'Belgrano → Nordelta', subtitle: 'Acceso Tigre' },
+    { id: '1', origin: 'Retiro (Terminal de Ómnibus)', destination: 'Mar del Plata', label: 'Retiro → Mar del Plata', subtitle: 'Ruta 2 • vía Chascomús' },
+    { id: '2', origin: 'Palermo (Plaza Italia)', destination: 'Rosario', label: 'Palermo → Rosario', subtitle: 'Ruta 9 • vía Zárate y San Nicolás' },
+    { id: '3', origin: 'Retiro (Terminal de Ómnibus)', destination: 'Gualeguaychú (Terminal / Costanera)', label: 'Retiro → Gualeguaychú', subtitle: 'Ruta 14 • vía Zárate' },
+    { id: '4', origin: 'Córdoba', destination: 'Rosario', label: 'Córdoba → Rosario', subtitle: 'Autopista 9 • vía Villa María' },
   ];
 
   const requireAuthRedirect = (message: string): boolean => {
@@ -137,12 +202,33 @@ export const SearchDashboardScreen: React.FC<SearchDashboardScreenProps> = ({
             id="home-notifications-btn"
             type="button"
             aria-label="Notificaciones"
-            className="w-9 h-9 rounded-full bg-[#F3F4F6] text-[#444444] flex items-center justify-center hover:bg-slate-200 transition cursor-pointer"
+            onClick={() => {
+              if (requireAuthRedirect('Debes iniciar sesión para ver tus notificaciones.')) return;
+              setIsNotificationsModalOpen(true);
+              void fetchNotifications();
+            }}
+            className="relative w-9 h-9 rounded-full bg-[#F3F4F6] text-[#444444] flex items-center justify-center hover:bg-slate-200 transition cursor-pointer"
           >
             <Bell className="w-4 h-4" />
+            {unreadNotificationsCount > 0 && (
+              <span className="absolute -top-1 -right-1 min-w-[16px] h-[16px] px-1 rounded-full bg-[#00A896] text-white text-[9px] font-bold flex items-center justify-center">
+                {unreadNotificationsCount > 9 ? '9+' : unreadNotificationsCount}
+              </span>
+            )}
           </button>
         </div>
       </header>
+
+      <NotificationsModal
+        isOpen={isNotificationsModalOpen}
+        onClose={() => setIsNotificationsModalOpen(false)}
+        notifications={notifications}
+        unreadCount={unreadNotificationsCount}
+        isLoading={isLoadingNotifications}
+        errorMessage={notificationsError}
+        onMarkAsRead={handleMarkNotificationRead}
+        onRefresh={() => void fetchNotifications()}
+      />
 
       {/* Contenedor Central */}
       <main className="max-w-md mx-auto px-4 pt-5 space-y-6">

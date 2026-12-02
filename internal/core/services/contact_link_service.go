@@ -51,13 +51,18 @@ func (s *ContactLinkService) GetContactLink(ctx context.Context, bookingID, requ
 		return nil, domain.ErrUnauthorized
 	}
 
-	// 3. Buscar el viaje correspondiente
+	// 3. Validar que la reserva esté confirmada o completada antes de exponer teléfono/enlace
+	if booking.Status != domain.BookingStatusConfirmed && booking.Status != domain.BookingStatusCompleted {
+		return nil, domain.ErrInvalidBookingStatus
+	}
+
+	// 4. Buscar el viaje correspondiente
 	trip, err := s.tripRepo.FindByID(ctx, booking.TripID)
 	if err != nil || trip == nil {
 		return nil, domain.ErrTripNotFound
 	}
 
-	// 4. Obtener datos del conductor y validar su número telefónico registrado
+	// 5. Obtener datos del conductor y validar su número telefónico registrado
 	if s.userRepo == nil {
 		return nil, domain.ErrDriverPhoneRequired
 	}
@@ -95,8 +100,29 @@ func (s *ContactLinkService) GetContactLink(ctx context.Context, bookingID, requ
 		passengerName,
 	)
 
+	driverName := strings.TrimSpace(driver.FullName())
+	if driverName == "" {
+		driverName = strings.TrimSpace(driver.FirstName)
+	}
+
+	pin := deriveBookingPIN(booking.ID)
+
 	return &ports.ContactLinkDTO{
 		WhatsAppURL: whatsappURL,
 		DriverPhone: driverPhone,
+		DriverName:  driverName,
+		PIN:         pin,
 	}, nil
+}
+
+func deriveBookingPIN(bookingID uuid.UUID) string {
+	b := bookingID[:]
+	n := (int(b[14])<<8 | int(b[15])) % 10000
+	digits := []byte{
+		byte('0' + (n/1000)%10),
+		byte('0' + (n/100)%10),
+		byte('0' + (n/10)%10),
+		byte('0' + n%10),
+	}
+	return string(digits)
 }

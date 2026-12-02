@@ -439,11 +439,9 @@ func TestTripRepository_SearchMatchingTrips(t *testing.T) {
 				matchedTripID,
 				driverID,
 				"Esteban",
-				"Quito",
 				"https://example.com/pic.jpg",
 				"Toyota",
 				"Corolla",
-				"AF123JK",
 				"Buenos Aires",
 				"Rosario",
 				-58.381600,
@@ -480,6 +478,8 @@ func TestTripRepository_SearchMatchingTrips(t *testing.T) {
 				strings.Contains(sql, "ST_Y(r.origin_geom)") &&
 				strings.Contains(sql, "ST_AsEncodedPolyline(ST_Simplify(r.route_path, 0.001), 5)") &&
 				!strings.Contains(sql, "ST_AsText") &&
+				!strings.Contains(sql, "last_name") &&
+				!strings.Contains(sql, "plate_number") &&
 				strings.Contains(sql, "ranked_trips") &&
 				strings.Contains(sql, "ST_LineLocatePoint") &&
 				strings.Contains(sql, "ORDER BY")
@@ -502,7 +502,6 @@ func TestTripRepository_SearchMatchingTrips(t *testing.T) {
 		assert.InDelta(t, -34.6037, rec.Trip.OriginCoords.Latitude, 0.001)
 		assert.InDelta(t, -58.3816, rec.Trip.OriginCoords.Longitude, 0.001)
 		assert.Equal(t, "Esteban", rec.DriverFirstName)
-		assert.Equal(t, "Quito", rec.DriverLastName)
 		assert.Equal(t, "Toyota", rec.VehicleBrand)
 		assert.Equal(t, 350.0, rec.PickupWalkDistanceM)
 		assert.Equal(t, 720.0, rec.DropoffWalkDistanceM)
@@ -721,6 +720,91 @@ func TestTripRepository_CalculateRouteDistanceKm(t *testing.T) {
 		assert.Zero(t, km)
 		assert.ErrorIs(t, err, domain.ErrInsufficientRoutePoints)
 		mockDB.AssertNotCalled(t, "QueryRow", mock.Anything, mock.Anything, mock.Anything)
+	})
+}
+
+func TestTripRepository_FindByDriverID(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	tripID := uuid.MustParse("01933e3d-0000-7000-8000-000000000100")
+	stopID := uuid.MustParse("01933e3d-0000-7000-8000-000000000150")
+	driverID := uuid.MustParse("01933e3d-0000-7000-8000-000000000099")
+	vehicleID := uuid.MustParse("01933e3d-0000-7000-8000-000000000001")
+
+	t.Run("rechaza driverID nulo sin consultar base de datos", func(t *testing.T) {
+		mockDB := new(MockDBExecutor)
+		repo := postgres.NewTripRepository(mockDB)
+
+		trips, err := repo.FindByDriverID(ctx, uuid.Nil, 20, 0)
+		assert.Nil(t, trips)
+		assert.ErrorIs(t, err, domain.ErrUnauthorized)
+		mockDB.AssertNotCalled(t, "Query", mock.Anything, mock.Anything, mock.Anything)
+	})
+
+	t.Run("consulta viajes por conductor con paradas intermedias en lote", func(t *testing.T) {
+		mockDB := new(MockDBExecutor)
+
+		tripRows := NewMockRows([][]any{
+			{
+				tripID,
+				driverID,
+				vehicleID,
+				"Buenos Aires",
+				-58.381600,
+				-34.603700,
+				"Rosario",
+				-60.639300,
+				-32.946800,
+				now.Add(24 * time.Hour),
+				now.Add(28 * time.Hour),
+				300.0,
+				240,
+				4,
+				3,
+				"ARS",
+				domain.MoneyFromCents(1250000, domain.CurrencyARS),
+				domain.MoneyFromCents(1550000, domain.CurrencyARS),
+				domain.MoneyFromCents(2805000, domain.CurrencyARS),
+				domain.MoneyFromCents(300000, domain.CurrencyARS),
+				"PUBLISHED",
+				now,
+				now,
+			},
+		})
+
+		stopRows := NewMockRows([][]any{
+			{
+				stopID,
+				tripID,
+				1,
+				"San Nicolás",
+				-60.225200,
+				-33.335800,
+				now.Add(26 * time.Hour),
+				now,
+			},
+		})
+
+		mockDB.On("Query", ctx, mock.MatchedBy(func(sql string) bool {
+			return strings.Contains(sql, "FROM trips") &&
+				strings.Contains(sql, "WHERE driver_id = $1") &&
+				strings.Contains(sql, "ORDER BY departure_time DESC") &&
+				strings.Contains(sql, "LIMIT $2 OFFSET $3")
+		}), []any{driverID, 20, 0}).Return(tripRows, nil)
+
+		mockDB.On("Query", ctx, mock.MatchedBy(func(sql string) bool {
+			return strings.Contains(sql, "FROM trip_stops") &&
+				strings.Contains(sql, "WHERE trip_id = ANY($1)")
+		}), []any{[]uuid.UUID{tripID}}).Return(stopRows, nil)
+
+		repo := postgres.NewTripRepository(mockDB)
+		trips, err := repo.FindByDriverID(ctx, driverID, 0, -5)
+		require.NoError(t, err)
+		require.Len(t, trips, 1)
+		assert.Equal(t, domain.TripStatusPublished, trips[0].Status)
+		require.Len(t, trips[0].Stops, 1)
+		assert.Equal(t, "San Nicolás", trips[0].Stops[0].LocationTitle)
+		mockDB.AssertExpectations(t)
 	})
 }
 

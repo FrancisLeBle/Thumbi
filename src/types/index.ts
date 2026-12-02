@@ -1,13 +1,17 @@
 export * from './api';
+import type { KYCStatus, TripStatus, VehicleStatus } from './api';
 
 export interface Vehicle {
   id: string;
   brand: string;
   model: string;
+  year?: number;
   color?: string;
   plate: string;
+  seatCapacity?: number;
   isActive: boolean;
-  status?: 'APPROVED' | 'PENDING_VERIFICATION' | 'REJECTED';
+  status?: VehicleStatus;
+  rejectionReason?: string;
 }
 
 export type UserVehicle = Vehicle;
@@ -19,14 +23,15 @@ export interface UserProfile {
   lastName?: string;
   fullName?: string;
   email?: string;
+  emailVerified?: boolean;
   phone?: string;
   rating: number;
   reviewsCount: number;
   reviewCount?: number;
   isVerified: boolean;
   isIdentityVerified?: boolean;
-  kycStatus?: 'APPROVED' | 'PENDING_VERIFICATION' | 'REJECTED' | 'NOT_STARTED';
-  role?: 'PASSENGER' | 'DRIVER';
+  kycStatus?: KYCStatus;
+  role?: 'PASSENGER' | 'DRIVER' | 'ADMIN';
   vehicles: Vehicle[];
 }
 
@@ -50,17 +55,27 @@ export interface StoredTrip {
   totalSeats: number;
   availableSeats: number;
   driver: string | Driver;
-  status: 'SCHEDULED' | 'IN_PROGRESS' | 'COMPLETED' | 'CANCELLED' | string;
+  status: TripStatus | string;
   role: 'driver' | 'passenger';
 }
 
+export interface TripStopInput {
+  stopOrder?: number;
+  locationTitle: string;
+  lat: number;
+  lon: number;
+  estimatedArrivalTime?: string;
+}
+
 export interface PublishTripPayload {
+  vehicleId?: string;
   origin: string;
   destination: string;
   originLat?: number;
   originLng?: number;
   destinationLat?: number;
   destinationLng?: number;
+  stops?: TripStopInput[];
   date: string;
   time: string;
   price: number;
@@ -72,12 +87,14 @@ export interface PublishTripPayload {
 }
 
 export interface CreateTripPayload {
+  vehicleId?: string;
   origin: string;
   destination: string;
   originLat?: number;
   originLng?: number;
   destinationLat?: number;
   destinationLng?: number;
+  stops?: TripStopInput[];
   pricePerSeat: number;
   availableSeats: number;
   departureTime: string;
@@ -99,25 +116,34 @@ export interface TripSearchResult {
   id: string;
   driverId: string;
   driverName: string;
+  driverFirstName?: string;
   driverRating: number;
   driverReviewsCount: number;
   driverVerified: boolean;
-  driverPhoneNumber?: string;
   driverAvatarUrl?: string;
   carModel: string;
   carColor?: string;
   durationMinutes: number;
+  totalDistanceKm?: number;
+  pickupWalkDistanceM?: number;
+  dropoffWalkDistanceM?: number;
   origin: string;
   destination: string;
   pricePerSeat: number;
+  capPricePerSeat?: number;
   availableSeats: number;
   departureTime: string;
-  status: 'SCHEDULED' | 'IN_PROGRESS' | 'COMPLETED' | 'CANCELLED';
+  status: TripStatus;
 }
 
 export interface VehicleFormData {
   brand: string;
   model: string;
+  year: number;
   color: string;
   plate: string;
+  seatCapacity: number;
+  driverLicenseBase64: string;
+  vehicleCedulaBase64: string;
+  insuranceBase64: string;
 }

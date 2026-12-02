@@ -65,6 +65,14 @@ func (m *MockBookingService) ListPassengerBookings(ctx context.Context, passenge
 	return args.Get(0).([]*ports.BookingDTO), args.Error(1)
 }
 
+func (m *MockBookingService) ConfirmMercadoPagoWebhook(ctx context.Context, paymentID string) (*ports.BookingDTO, error) {
+	args := m.Called(ctx, paymentID)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).(*ports.BookingDTO), args.Error(1)
+}
+
 // MockContactLinkService implementa adapterHttp.ContactLinkService con testify/mock
 type MockContactLinkService struct {
 	mock.Mock
@@ -270,6 +278,7 @@ func TestBookingHandler_CreateBooking(t *testing.T) {
 			PaymentIntent: &ports.PaymentIntentResult{
 				GatewayRef:   "pi_mock_12345",
 				ClientSecret: "pi_mock_12345_secret_abc",
+				CheckoutURL:  "https://www.mercadopago.com.ar/checkout/v1/redirect?pref_id=pi_mock_12345",
 				Amount:       domain.MoneyFromCents(300000, domain.CurrencyARS),
 				Currency:     domain.CurrencyARS,
 				Status:       "requires_payment_method",
@@ -307,6 +316,8 @@ func TestBookingHandler_CreateBooking(t *testing.T) {
 			"amount":   float64(300000),
 			"currency": "ARS",
 		}, bookingData["total_price"])
+		intentData := bookingData["payment_intent"].(map[string]any)
+		assert.Equal(t, "https://www.mercadopago.com.ar/checkout/v1/redirect?pref_id=pi_mock_12345", intentData["checkout_url"])
 	})
 
 	t.Run("ignora passenger_id inyectado en el cuerpo JSON y usa exclusivamente el del token autenticado", func(t *testing.T) {
@@ -559,6 +570,43 @@ func TestBookingHandler_ConfirmPayment(t *testing.T) {
 		require.NoError(t, err)
 		assert.Contains(t, resp["message"], "exitosamente")
 	})
+
+	t.Run("procesa webhook v2 de Mercado Pago con data.id delegando a ConfirmMercadoPagoWebhook", func(t *testing.T) {
+		mockSvc := new(MockBookingService)
+		router := setupBookingTestRouter(mockSvc, uuid.Nil)
+
+		confirmedDTO := &ports.BookingDTO{
+			ID:          webhookBookingID,
+			TripID:      tripID,
+			PassengerID: passengerID,
+			SeatsBooked: 1,
+			Currency:    domain.CurrencyARS,
+			TotalPrice:  domain.MoneyFromCents(172500, domain.CurrencyARS),
+			Status:      domain.BookingStatusConfirmed,
+		}
+
+		mockSvc.On("ConfirmMercadoPagoWebhook", mock.Anything, "987654321").Return(confirmedDTO, nil)
+
+		mpPayload, _ := json.Marshal(map[string]any{
+			"type":   "payment",
+			"action": "payment.created",
+			"data":   map[string]any{"id": "987654321"},
+		})
+
+		req, _ := http.NewRequest(http.MethodPost, "/v1/payments/webhook", bytes.NewBuffer(mpPayload))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Webhook-Secret", testWebhookSecret)
+
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+
+		assert.Equal(t, http.StatusOK, w.Code)
+		var resp map[string]any
+		err := json.Unmarshal(w.Body.Bytes(), &resp)
+		require.NoError(t, err)
+		assert.Contains(t, resp["message"], "exitosamente")
+		mockSvc.AssertExpectations(t)
+	})
 }
 
 func TestBookingHandler_CancelBooking(t *testing.T) {
@@ -802,8 +850,10 @@ func TestBookingHandler_GetContactLink(t *testing.T) {
 		router := setupBookingTestRouter(mockSvc, passengerID, mockContactSvc)
 
 		expectedDTO := &ports.ContactLinkDTO{
-			WhatsAppURL: "https://wa.me/5491112345678?text=%C2%A1Hola%21+Te+escribo+por+el+viaje+de+hoy...",
-			DriverPhone: "+54 9 11 1234-5678",
+			WhatsAppURL: "https://wa.me/5491198765432?text=%C2%A1Hola%21+Te+escribo+por+el+viaje+de+hoy...",
+			DriverPhone: "+54 9 11 9876-5432",
+			DriverName:  "Carlos Gómez",
+			PIN:         "2345",
 		}
 
 		mockContactSvc.On("GetContactLink", mock.Anything, bookingID, passengerID).
@@ -821,6 +871,8 @@ func TestBookingHandler_GetContactLink(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, expectedDTO.WhatsAppURL, resp["whatsapp_url"])
 		assert.Equal(t, expectedDTO.DriverPhone, resp["driver_phone"])
+		assert.Equal(t, expectedDTO.DriverName, resp["driver_name"])
+		assert.Equal(t, expectedDTO.PIN, resp["pin"])
 	})
 
 	t.Run("retorna 422 Unprocessable Entity si el conductor no posee teléfono registrado", func(t *testing.T) {

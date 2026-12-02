@@ -66,28 +66,28 @@ export function calculateSuggestedTripPricing(
   const safeSeats = Math.max(1, seatsOffered);
 
   const fuelPricePerLiter =
-    config?.fuel_price_per_liter && config.fuel_price_per_liter.amount > 0
-      ? config.fuel_price_per_liter.amount / 100
+    config?.fuelPricePerLiter && config.fuelPricePerLiter.amount > 0
+      ? config.fuelPricePerLiter.amount / 100
       : DEFAULT_TRIP_PRICING_RATES.fuelPricePerLiterArs;
 
   const consumptionPer100Km =
-    config?.fuel_consumption_liters_per_100km && config.fuel_consumption_liters_per_100km > 0
-      ? config.fuel_consumption_liters_per_100km
+    config?.fuelConsumptionLitersPer100km && config.fuelConsumptionLitersPer100km > 0
+      ? config.fuelConsumptionLitersPer100km
       : DEFAULT_TRIP_PRICING_RATES.fuelConsumptionLitersPer100Km;
 
   const tollRatePerStation =
-    config?.toll_rate_per_station && config.toll_rate_per_station.amount >= 0
-      ? config.toll_rate_per_station.amount / 100
+    config?.tollRatePerStation && config.tollRatePerStation.amount >= 0
+      ? config.tollRatePerStation.amount / 100
       : DEFAULT_TRIP_PRICING_RATES.tollRatePerStationArs;
 
   const tollIntervalKm =
-    config?.toll_interval_km && config.toll_interval_km >= 10
-      ? config.toll_interval_km
+    config?.tollIntervalKm && config.tollIntervalKm >= 10
+      ? config.tollIntervalKm
       : DEFAULT_TRIP_PRICING_RATES.tollIntervalKm;
 
   const depreciationPerKm =
-    config?.vehicle_depreciation_per_km && config.vehicle_depreciation_per_km.amount >= 0
-      ? config.vehicle_depreciation_per_km.amount / 100
+    config?.vehicleDepreciationPerKm && config.vehicleDepreciationPerKm.amount >= 0
+      ? config.vehicleDepreciationPerKm.amount / 100
       : DEFAULT_TRIP_PRICING_RATES.vehicleDepreciationPerKmArs;
 
   const litersNeeded = (safeDistanceKm / 100) * consumptionPer100Km;

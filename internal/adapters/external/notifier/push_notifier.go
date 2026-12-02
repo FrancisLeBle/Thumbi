@@ -6,6 +6,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/thumbi/backend/internal/core/domain"
 	"github.com/thumbi/backend/internal/core/ports"
 )
 
@@ -58,3 +60,42 @@ func (n *PushNotifier) GetHistory() []DispatchedNotification {
 }
 
 var _ ports.Notifier = (*PushNotifier)(nil)
+
+// NotificationSink define el contrato mínimo para persistir notificaciones emitidas en PostgreSQL.
+type NotificationSink interface {
+	Create(ctx context.Context, notif *domain.UserNotification) error
+}
+
+// PersistentPushNotifier envuelve PushNotifier y guarda cada notificación emitida en user_notifications ($0 costo).
+type PersistentPushNotifier struct {
+	inner *PushNotifier
+	repo  NotificationSink
+}
+
+// NewPersistentPushNotifier crea un notificador que registra en base de datos cada evento de notificación.
+func NewPersistentPushNotifier(repo NotificationSink) *PersistentPushNotifier {
+	return &PersistentPushNotifier{
+		inner: NewPushNotifier(),
+		repo:  repo,
+	}
+}
+
+func (p *PersistentPushNotifier) SendResolutionNotification(ctx context.Context, payload ports.NotificationPayload) error {
+	if p.repo != nil && payload.UserID != uuid.Nil {
+		if notif, err := domain.NewUserNotification(
+			payload.UserID,
+			payload.Type,
+			payload.Title,
+			payload.Message,
+			payload.Metadata,
+			time.Now().UTC(),
+		); err == nil {
+			if saveErr := p.repo.Create(ctx, notif); saveErr != nil {
+				log.Printf("[WARN] No se pudo persistir notificación in-app para usuario %s: %v", payload.UserID, saveErr)
+			}
+		}
+	}
+	return p.inner.SendResolutionNotification(ctx, payload)
+}
+
+var _ ports.Notifier = (*PersistentPushNotifier)(nil)

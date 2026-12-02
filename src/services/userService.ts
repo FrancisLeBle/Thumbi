@@ -1,5 +1,20 @@
 import { apiClient, ApiClientError, hasValidAuthToken } from './apiClient';
-import type { Vehicle, UserVehicle, UserProfile } from '../types';
+import type {
+  Vehicle,
+  UserVehicle,
+  UserProfile,
+  KYCStatus,
+  KYCStatusResponse,
+  KYCSubmissionPayload,
+  KYCSubmissionResponse,
+  AdminKYCItem,
+  AdminVehicleItem,
+  VehicleStatus,
+  NotificationItem,
+  NotificationsListResponse,
+  NotificationPreferences,
+  PrivacySettings,
+} from '../types';
 
 export type { Vehicle, UserVehicle, UserProfile };
 
@@ -10,6 +25,7 @@ export const GUEST_USER_PROFILE: UserProfile = {
   lastName: '',
   fullName: '',
   email: '',
+  emailVerified: false,
   phone: '',
   rating: 0,
   reviewsCount: 0,
@@ -24,14 +40,13 @@ export const GUEST_USER_PROFILE: UserProfile = {
 export interface RegisterVehiclePayload {
   brand: string;
   model: string;
-  year?: number;
-  color?: string;
+  year: number;
+  color: string;
   plate: string;
-  seatCapacity?: number;
-  driverLicenseBase64?: string;
-  vehicleCedulaBase64?: string;
-  insuranceBase64?: string;
-  isActive?: boolean;
+  seatCapacity: number;
+  driverLicenseBase64: string;
+  vehicleCedulaBase64: string;
+  insuranceBase64: string;
 }
 
 export interface ApiVehicleItem {
@@ -43,8 +58,14 @@ export interface ApiVehicleItem {
   plateNumber: string;
   color?: string;
   seatCapacity: number;
+  driverLicenseUrl?: string;
+  vehicleCedulaUrl?: string;
+  insurancePolicyUrl?: string;
   isActive?: boolean;
-  status: 'APPROVED' | 'PENDING_VERIFICATION' | 'REJECTED';
+  status: VehicleStatus;
+  rejectionReason?: string;
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 export interface VehicleStatusApiResponse {
@@ -57,27 +78,21 @@ export interface VehicleStatusApiResponse {
 export interface VehicleRegisterApiResponse {
   message: string;
   status: string;
-  vehicle: {
-    id: string;
-    brand: string;
-    model: string;
-    year: number;
-    plateNumber: string;
-    seatCapacity: number;
-    status: 'APPROVED' | 'PENDING_VERIFICATION' | 'REJECTED';
-  };
+  vehicle: ApiVehicleItem;
+  vehicles?: ApiVehicleItem[];
 }
 
 export interface AuthMeApiResponse {
   user: {
     id: string;
     email: string;
+    emailVerified?: boolean;
     firstName: string;
     lastName: string;
     avatarUrl?: string;
     phone?: string;
-    role: 'PASSENGER' | 'DRIVER';
-    kycStatus: 'APPROVED' | 'PENDING_VERIFICATION' | 'REJECTED' | 'NOT_STARTED';
+    role: 'PASSENGER' | 'DRIVER' | 'ADMIN';
+    kycStatus: KYCStatus;
     isDriverActive: boolean;
     ratingAvg?: number;
     ratingCount?: number;
@@ -85,6 +100,21 @@ export interface AuthMeApiResponse {
   capabilities: {
     canBookRides: boolean;
     canPublishRides: boolean;
+  };
+}
+
+function mapApiVehicle(v: ApiVehicleItem): Vehicle {
+  return {
+    id: v.id,
+    brand: v.brand,
+    model: v.model,
+    year: v.year,
+    color: v.color || 'Blanco',
+    plate: v.plateNumber,
+    seatCapacity: v.seatCapacity,
+    isActive: Boolean(v.isActive),
+    status: v.status || 'PENDING_VERIFICATION',
+    rejectionReason: v.rejectionReason,
   };
 }
 
@@ -110,22 +140,15 @@ export async function fetchUserProfile(): Promise<UserProfile> {
 
     const vehiclesList: Vehicle[] = [];
     if (vehicleData.status === 'fulfilled' && vehicleData.value?.hasVehicle) {
-      const rawVehicles = Array.isArray(vehicleData.value.vehicles) && vehicleData.value.vehicles.length > 0
-        ? vehicleData.value.vehicles
-        : vehicleData.value.vehicle
-          ? [vehicleData.value.vehicle]
-          : [];
+      const rawVehicles =
+        Array.isArray(vehicleData.value.vehicles) && vehicleData.value.vehicles.length > 0
+          ? vehicleData.value.vehicles
+          : vehicleData.value.vehicle
+            ? [vehicleData.value.vehicle]
+            : [];
 
-      rawVehicles.forEach((v, idx) => {
-        vehiclesList.push({
-          id: v.id,
-          brand: v.brand,
-          model: v.model,
-          color: v.color || 'Blanco',
-          plate: v.plateNumber,
-          isActive: typeof v.isActive === 'boolean' ? v.isActive : idx === 0,
-          status: v.status || 'APPROVED',
-        });
+      rawVehicles.forEach((v) => {
+        vehiclesList.push(mapApiVehicle(v));
       });
     }
 
@@ -139,6 +162,7 @@ export async function fetchUserProfile(): Promise<UserProfile> {
       lastName,
       fullName,
       email: u.email,
+      emailVerified: Boolean(u.emailVerified),
       phone: u.phone || '',
       rating,
       reviewsCount,
@@ -159,6 +183,43 @@ export async function fetchUserProfile(): Promise<UserProfile> {
 }
 
 /**
+ * Consulta el estado de la verificación de identidad KYC del usuario autenticado.
+ * Endpoint: GET /v1/kyc/status
+ */
+export async function getKycStatusApi(): Promise<KYCStatusResponse> {
+  return apiClient.get<KYCStatusResponse>('/v1/kyc/status');
+}
+
+/**
+ * Envía documentación de identidad (frente, dorso y selfie) para revisión manual ($0).
+ * Endpoint: POST /v1/kyc/submit
+ */
+export async function submitKycApi(payload: KYCSubmissionPayload): Promise<KYCSubmissionResponse> {
+  const docNumber = payload.documentNumber.trim();
+  if (
+    !payload.documentType ||
+    docNumber.length < 5 ||
+    !payload.frontImageBase64.trim() ||
+    !payload.backImageBase64.trim() ||
+    !payload.selfie3dBase64.trim()
+  ) {
+    throw new ApiClientError(
+      'INVALID_KYC_PAYLOAD',
+      'Completa el tipo y número de documento junto con frente, dorso y selfie.',
+      400
+    );
+  }
+
+  return apiClient.post<KYCSubmissionResponse>('/v1/kyc/submit', {
+    document_type: payload.documentType,
+    document_number: docNumber,
+    front_image_base64: payload.frontImageBase64,
+    back_image_base64: payload.backImageBase64,
+    selfie_3d_base64: payload.selfie3dBase64,
+  });
+}
+
+/**
  * Consulta el estado de verificación del vehículo en el backend.
  * Endpoint: GET /v1/vehicles/status
  */
@@ -167,86 +228,186 @@ export async function getVehicleStatus(): Promise<VehicleStatusApiResponse> {
 }
 
 /**
- * Registra un nuevo vehículo con su documentación en el backend en Go.
+ * Registra un nuevo vehículo con su documentación real para revisión manual.
  * Endpoint: POST /v1/vehicles/register
  */
 export async function registerVehicleApi(payload: RegisterVehiclePayload): Promise<Vehicle> {
-  const currentYear = new Date().getFullYear();
-  const year = payload.year || currentYear;
-  const seatCapacity = payload.seatCapacity || 4;
+  if (
+    !payload.brand.trim() ||
+    !payload.model.trim() ||
+    !payload.color.trim() ||
+    !payload.plate.trim() ||
+    !payload.year ||
+    !payload.seatCapacity ||
+    !payload.driverLicenseBase64.trim() ||
+    !payload.vehicleCedulaBase64.trim() ||
+    !payload.insuranceBase64.trim()
+  ) {
+    throw new ApiClientError(
+      'INVALID_VEHICLE_PAYLOAD',
+      'Completa todos los campos y adjunta licencia de conducir, cédula del vehículo y seguro.',
+      400
+    );
+  }
 
   const res = await apiClient.post<VehicleRegisterApiResponse>('/v1/vehicles/register', {
     brand: payload.brand.trim(),
     model: payload.model.trim(),
-    year,
+    year: payload.year,
     plate_number: payload.plate.trim().toUpperCase(),
-    color: payload.color?.trim() || 'Blanco',
-    seat_capacity: seatCapacity,
-    driver_license_base64: payload.driverLicenseBase64 || 'data:image/jpeg;base64,placeholderLicense',
-    vehicle_cedula_base64: payload.vehicleCedulaBase64 || 'data:image/jpeg;base64,placeholderCedula',
-    insurance_base64: payload.insuranceBase64 || 'data:image/jpeg;base64,placeholderInsurance',
+    color: payload.color.trim(),
+    seat_capacity: payload.seatCapacity,
+    driver_license_base64: payload.driverLicenseBase64,
+    vehicle_cedula_base64: payload.vehicleCedulaBase64,
+    insurance_base64: payload.insuranceBase64,
   });
 
+  return mapApiVehicle(res.vehicle);
+}
+
+/**
+ * Establece el vehículo activo del usuario (únicamente vehículos APPROVED).
+ * Endpoint: POST /v1/vehicles/:id/active
+ */
+export async function setActiveVehicleApi(vehicleId: string): Promise<Vehicle[]> {
+  const res = await apiClient.post<{ vehicles?: ApiVehicleItem[] }>(
+    `/v1/vehicles/${vehicleId}/active`,
+    {}
+  );
+  if (Array.isArray(res?.vehicles)) {
+    return res.vehicles.map(mapApiVehicle);
+  }
+  const profile = await fetchUserProfile();
+  return profile.vehicles;
+}
+
+/**
+ * Lista las solicitudes de KYC pendientes de revisión manual (solo ADMIN).
+ * Endpoint: GET /v1/admin/kyc/pending
+ */
+export async function listPendingKycApi(): Promise<AdminKYCItem[]> {
+  const res = await apiClient.get<{ items?: AdminKYCItem[] }>('/v1/admin/kyc/pending');
+  return Array.isArray(res?.items) ? res.items : [];
+}
+
+/**
+ * Aprueba o rechaza manualmente una verificación KYC pendiente (solo ADMIN).
+ * Endpoint: POST /v1/admin/kyc/:id/resolve
+ */
+export async function resolveKycApi(
+  kycId: string,
+  approved: boolean,
+  reason = ''
+): Promise<{ message: string; status: KYCStatus; kyc?: AdminKYCItem }> {
+  return apiClient.post<{ message: string; status: KYCStatus; kyc?: AdminKYCItem }>(
+    `/v1/admin/kyc/${kycId}/resolve`,
+    {
+      approved,
+      reason: reason.trim(),
+    }
+  );
+}
+
+/**
+ * Lista los vehículos pendientes de verificación manual (solo ADMIN).
+ * Endpoint: GET /v1/admin/vehicles/pending
+ */
+export async function listPendingVehiclesApi(): Promise<AdminVehicleItem[]> {
+  const res = await apiClient.get<{ items?: AdminVehicleItem[] }>('/v1/admin/vehicles/pending');
+  return Array.isArray(res?.items) ? res.items : [];
+}
+
+/**
+ * Aprueba o rechaza manualmente un vehículo pendiente (solo ADMIN).
+ * Endpoint: POST /v1/admin/vehicles/:id/resolve
+ */
+export async function resolveVehicleApi(
+  vehicleId: string,
+  approved: boolean,
+  reason = ''
+): Promise<{ message: string; status: VehicleStatus; vehicle?: AdminVehicleItem }> {
+  return apiClient.post<{ message: string; status: VehicleStatus; vehicle?: AdminVehicleItem }>(
+    `/v1/admin/vehicles/${vehicleId}/resolve`,
+    {
+      approved,
+      reason: reason.trim(),
+    }
+  );
+}
+
+/**
+ * Lista las notificaciones in-app del usuario autenticado.
+ * Endpoint: GET /v1/notifications
+ */
+export async function listNotifications(
+  limit = 20,
+  offset = 0
+): Promise<NotificationsListResponse> {
+  const res = await apiClient.get<NotificationsListResponse>(
+    `/v1/notifications?limit=${limit}&offset=${offset}`
+  );
   return {
-    id: res.vehicle.id,
-    brand: res.vehicle.brand,
-    model: res.vehicle.model,
-    color: payload.color?.trim() || 'Blanco',
-    plate: res.vehicle.plateNumber,
-    isActive: payload.isActive ?? true,
-    status: res.vehicle.status || 'PENDING_VERIFICATION',
+    items: Array.isArray(res?.items) ? res.items : [],
+    unreadCount: typeof res?.unreadCount === 'number' ? res.unreadCount : 0,
   };
 }
 
 /**
- * Agrega un nuevo vehículo invocando la API de registro.
+ * Marca una notificación in-app como leída.
+ * Endpoint: POST /v1/notifications/:id/read
  */
-export async function addVehicleApi(vehicle: {
-  brand: string;
-  model: string;
-  color?: string;
-  plate: string;
-  isActive?: boolean;
-}): Promise<Vehicle> {
-  return registerVehicleApi(vehicle);
+export async function markNotificationRead(
+  notificationId: string
+): Promise<{ message?: string; notification?: NotificationItem }> {
+  return apiClient.post<{ message?: string; notification?: NotificationItem }>(
+    `/v1/notifications/${notificationId}/read`,
+    {}
+  );
 }
 
 /**
- * Confirma la verificación de identidad KYC del usuario autenticado.
- * Endpoint: POST /v1/kyc/verify
+ * Obtiene las preferencias de notificaciones del usuario autenticado.
+ * Endpoint: GET /v1/users/me/notification-preferences
  */
-export async function verifyIdentityApi(): Promise<void> {
-  await apiClient.post('/v1/kyc/verify', {});
+export async function getNotificationPreferences(): Promise<NotificationPreferences> {
+  return apiClient.get<NotificationPreferences>('/v1/users/me/notification-preferences');
 }
 
 /**
- * Establece el vehículo activo del usuario.
+ * Actualiza las preferencias de notificaciones del usuario autenticado.
+ * Endpoint: PUT /v1/users/me/notification-preferences
  */
-export async function setActiveVehicleApi(vehicleId: string): Promise<Vehicle[]> {
-  try {
-    const res = await apiClient.post<{ vehicles?: ApiVehicleItem[] }>(`/v1/vehicles/${vehicleId}/active`, {});
-    if (Array.isArray(res?.vehicles)) {
-      return res.vehicles.map((v) => ({
-        id: v.id,
-        brand: v.brand,
-        model: v.model,
-        color: v.color || 'Blanco',
-        plate: v.plateNumber,
-        isActive: Boolean(v.isActive),
-        status: v.status || 'APPROVED',
-      }));
-    }
-  } catch (err: unknown) {
-    if (err instanceof ApiClientError && (err.code === 'UNAUTHORIZED' || err.status === 401)) {
-      throw err;
-    }
-  }
+export async function updateNotificationPreferences(
+  prefs: Partial<Omit<NotificationPreferences, 'userId' | 'updatedAt'>>
+): Promise<NotificationPreferences> {
+  return apiClient.put<NotificationPreferences>('/v1/users/me/notification-preferences', {
+    push_enabled: prefs.pushEnabled,
+    trip_updates_enabled: prefs.tripUpdatesEnabled,
+    messages_enabled: prefs.messagesEnabled,
+    promotions_enabled: prefs.promotionsEnabled,
+    email_receipts_enabled: prefs.emailReceiptsEnabled,
+  });
+}
 
-  const profile = await fetchUserProfile();
-  return profile.vehicles.map((v) => ({
-    ...v,
-    isActive: v.id === vehicleId,
-  }));
+/**
+ * Obtiene la configuración de privacidad y seguridad del usuario autenticado.
+ * Endpoint: GET /v1/users/me/privacy-settings
+ */
+export async function getPrivacySettings(): Promise<PrivacySettings> {
+  return apiClient.get<PrivacySettings>('/v1/users/me/privacy-settings');
+}
+
+/**
+ * Actualiza la configuración de privacidad y seguridad del usuario autenticado.
+ * Endpoint: PUT /v1/users/me/privacy-settings
+ */
+export async function updatePrivacySettings(
+  settings: Partial<Omit<PrivacySettings, 'userId' | 'updatedAt'>>
+): Promise<PrivacySettings> {
+  return apiClient.put<PrivacySettings>('/v1/users/me/privacy-settings', {
+    phone_visibility: settings.phoneVisibility,
+    biometric_enabled: settings.biometricEnabled,
+  });
 }
 
 /**
@@ -254,11 +415,21 @@ export async function setActiveVehicleApi(vehicleId: string): Promise<Vehicle[]>
  */
 export const userService = {
   fetchUserProfile,
+  getKycStatusApi,
+  submitKycApi,
   getVehicleStatus,
   registerVehicleApi,
-  addVehicleApi,
   setActiveVehicleApi,
-  verifyIdentityApi,
+  listPendingKycApi,
+  resolveKycApi,
+  listPendingVehiclesApi,
+  resolveVehicleApi,
+  listNotifications,
+  markNotificationRead,
+  getNotificationPreferences,
+  updateNotificationPreferences,
+  getPrivacySettings,
+  updatePrivacySettings,
 
   async getProfile(): Promise<UserProfile> {
     return fetchUserProfile();
@@ -269,14 +440,8 @@ export const userService = {
     return profile.vehicles;
   },
 
-  async addVehicle(vehicle: {
-    brand: string;
-    model: string;
-    color?: string;
-    plate: string;
-    isActive?: boolean;
-  }): Promise<Vehicle> {
-    return addVehicleApi(vehicle);
+  async addVehicle(vehicle: RegisterVehiclePayload): Promise<Vehicle> {
+    return registerVehicleApi(vehicle);
   },
 
   async setActiveVehicle(vehicleId: string): Promise<Vehicle[]> {

@@ -114,11 +114,6 @@ export function clearAuthToken(): void {
  */
 function handleUnauthorized(): void {
   clearAuthToken();
-  try {
-    localStorage.removeItem('thumbi_user_profile');
-  } catch {
-    // Ignorar errores de almacenamiento
-  }
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent(UNAUTHORIZED_EVENT));
   }
@@ -198,7 +193,10 @@ async function request<T = unknown>(endpoint: string, options: RequestOptions = 
       };
     }
 
-    if (response.status === 401 || errorData.code === 'UNAUTHORIZED') {
+    if (
+      (response.status === 401 && errorData.code !== 'INVALID_CREDENTIALS') ||
+      errorData.code === 'UNAUTHORIZED'
+    ) {
       handleUnauthorized();
     }
 

@@ -404,6 +404,168 @@ func (r *tripRepository) FindByIDsForUpdate(ctx context.Context, ids []uuid.UUID
 	return trips, nil
 }
 
+// FindByDriverID recupera los viajes publicados por un conductor con sus paradas intermedias en lote.
+func (r *tripRepository) FindByDriverID(ctx context.Context, driverID uuid.UUID, limit, offset int) ([]*domain.Trip, error) {
+	if driverID == uuid.Nil {
+		return nil, domain.ErrUnauthorized
+	}
+	if limit <= 0 {
+		limit = 20
+	} else if limit > 100 {
+		limit = 100
+	}
+	if offset < 0 {
+		offset = 0
+	}
+
+	exec := executor(ctx, r.db)
+	query := `
+		SELECT
+			id, driver_id, vehicle_id,
+			origin_title, ST_X(origin_geom), ST_Y(origin_geom),
+			destination_title, ST_X(destination_geom), ST_Y(destination_geom),
+			departure_time, estimated_arrival_time,
+			total_distance_km, total_duration_minutes,
+			total_seats_offered, available_seats,
+			currency,
+			price_per_seat, cap_price_per_seat,
+			estimated_fuel_cost, estimated_toll_cost,
+			status, created_at, updated_at
+		FROM trips
+		WHERE driver_id = $1
+		ORDER BY departure_time DESC
+		LIMIT $2 OFFSET $3
+	`
+
+	rows, err := exec.Query(ctx, query, driverID, limit, offset)
+	if err != nil {
+		return nil, fmt.Errorf("error consultando viajes del conductor: %w", err)
+	}
+	defer rows.Close()
+
+	trips := make([]*domain.Trip, 0)
+	tripIndexByID := make(map[uuid.UUID]int)
+	tripIDs := make([]uuid.UUID, 0)
+
+	for rows.Next() {
+		var (
+			trip               domain.Trip
+			originLon          float64
+			originLat          float64
+			destLon            float64
+			destLat            float64
+			currencyStr        string
+			pricePerSeatNum    pgtype.Numeric
+			capPricePerSeatNum pgtype.Numeric
+			fuelCostNum        pgtype.Numeric
+			tollCostNum        pgtype.Numeric
+			statusStr          string
+		)
+
+		if err := rows.Scan(
+			&trip.ID,
+			&trip.DriverID,
+			&trip.VehicleID,
+			&trip.OriginTitle,
+			&originLon,
+			&originLat,
+			&trip.DestinationTitle,
+			&destLon,
+			&destLat,
+			&trip.DepartureTime,
+			&trip.EstimatedArrivalTime,
+			&trip.TotalDistanceKm,
+			&trip.TotalDurationMinutes,
+			&trip.TotalSeatsOffered,
+			&trip.AvailableSeats,
+			&currencyStr,
+			&pricePerSeatNum,
+			&capPricePerSeatNum,
+			&fuelCostNum,
+			&tollCostNum,
+			&statusStr,
+			&trip.CreatedAt,
+			&trip.UpdatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("error escaneando viaje del conductor: %w", err)
+		}
+
+		cur, err := domain.ParseCurrency(currencyStr)
+		if err != nil {
+			return nil, fmt.Errorf("error parseando currency de viaje: %w", err)
+		}
+		trip.Currency = cur
+
+		if trip.PricePerSeat, err = pgNumericToMoney(pricePerSeatNum, cur); err != nil {
+			return nil, fmt.Errorf("error convirtiendo price_per_seat: %w", err)
+		}
+		if trip.CapPricePerSeat, err = pgNumericToMoney(capPricePerSeatNum, cur); err != nil {
+			return nil, fmt.Errorf("error convirtiendo cap_price_per_seat: %w", err)
+		}
+		if trip.EstimatedFuelCost, err = pgNumericToMoney(fuelCostNum, cur); err != nil {
+			return nil, fmt.Errorf("error convirtiendo estimated_fuel_cost: %w", err)
+		}
+		if trip.EstimatedTollCost, err = pgNumericToMoney(tollCostNum, cur); err != nil {
+			return nil, fmt.Errorf("error convirtiendo estimated_toll_cost: %w", err)
+		}
+
+		trip.Status = domain.TripStatus(statusStr)
+		if !trip.Status.IsValid() {
+			return nil, fmt.Errorf("%w: estado de viaje inválido %s", domain.ErrInvalidStatus, statusStr)
+		}
+		if origCoords, errCoords := domain.NewCoordinates(originLat, originLon); errCoords == nil {
+			trip.OriginCoords = origCoords
+		}
+		if destCoords, errCoords := domain.NewCoordinates(destLat, destLon); errCoords == nil {
+			trip.DestinationCoords = destCoords
+		}
+
+		tripIndexByID[trip.ID] = len(trips)
+		tripIDs = append(tripIDs, trip.ID)
+		trips = append(trips, &trip)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("error iterando viajes del conductor: %w", err)
+	}
+
+	if len(tripIDs) > 0 {
+		stopsQuery := `
+			SELECT id, trip_id, stop_order, location_title, ST_X(location_geom), ST_Y(location_geom), estimated_arrival_time, created_at
+			FROM trip_stops
+			WHERE trip_id = ANY($1)
+			ORDER BY trip_id ASC, stop_order ASC
+		`
+		stopRows, errStops := exec.Query(ctx, stopsQuery, tripIDs)
+		if errStops == nil {
+			defer stopRows.Close()
+			for stopRows.Next() {
+				var stop domain.TripStop
+				var stopLon, stopLat float64
+				if errScan := stopRows.Scan(
+					&stop.ID,
+					&stop.TripID,
+					&stop.StopOrder,
+					&stop.LocationTitle,
+					&stopLon,
+					&stopLat,
+					&stop.EstimatedArrivalTime,
+					&stop.CreatedAt,
+				); errScan == nil {
+					if stopCoords, errCoords := domain.NewCoordinates(stopLat, stopLon); errCoords == nil {
+						stop.Coords = stopCoords
+						if idx, ok := tripIndexByID[stop.TripID]; ok {
+							trips[idx].Stops = append(trips[idx].Stops, stop)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	return trips, nil
+}
+
 // SearchMatchingTrips ejecuta la búsqueda geoespacial optimizada usando el índice GIST de expresión (route_path::geography),
 // filtrando dirección con ST_LineLocatePoint antes de calcular distancias geodésicas exactas (ST_Distance), proyectando
 // origen/destino vía ST_X/ST_Y y retornando una polilínea simplificada y comprimida (ST_Simplify + ST_AsEncodedPolyline).
@@ -462,11 +624,9 @@ func (r *tripRepository) SearchMatchingTrips(ctx context.Context, params ports.S
 			r.id,
 			r.driver_id,
 			u.first_name,
-			u.last_name,
 			COALESCE(u.avatar_url, ''),
 			v.brand,
 			v.model,
-			v.plate_number,
 			r.origin_title,
 			r.destination_title,
 			ST_X(r.origin_geom) AS origin_lon,
@@ -537,11 +697,9 @@ func (r *tripRepository) SearchMatchingTrips(ctx context.Context, params ports.S
 			&rec.Trip.ID,
 			&rec.Trip.DriverID,
 			&rec.DriverFirstName,
-			&rec.DriverLastName,
 			&rec.DriverAvatarURL,
 			&rec.VehicleBrand,
 			&rec.VehicleModel,
-			&rec.VehiclePlate,
 			&rec.Trip.OriginTitle,
 			&rec.Trip.DestinationTitle,
 			&originLon,

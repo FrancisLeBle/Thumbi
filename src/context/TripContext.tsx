@@ -23,29 +23,10 @@ export interface TripContextType {
 
 const TripContext = createContext<TripContextType | undefined>(undefined);
 
-const TRIPS_STORAGE_KEY = 'thumbi_trips';
-
 export const TripProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
   const { isAuthenticated, isAuthChecking } = useUser();
 
-  const [trips, setTrips] = useState<Trip[]>(() => {
-    if (!hasValidAuthToken()) {
-      return [];
-    }
-    try {
-      const saved = localStorage.getItem(TRIPS_STORAGE_KEY);
-      if (saved) {
-        const parsed = JSON.parse(saved) as Trip[];
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          return parsed;
-        }
-      }
-    } catch {
-      // Ignorar error de parsing
-    }
-    return [];
-  });
-
+  const [trips, setTrips] = useState<Trip[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -60,11 +41,6 @@ export const TripProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     try {
       const data = await tripService.fetchTripsApi();
       setTrips(Array.isArray(data) ? data : []);
-      try {
-        localStorage.setItem(TRIPS_STORAGE_KEY, JSON.stringify(Array.isArray(data) ? data : []));
-      } catch {
-        // Ignorar error de almacenamiento
-      }
     } catch (err: unknown) {
       if (err instanceof ApiClientError && (err.code === 'UNAUTHORIZED' || err.status === 401)) {
         setTrips([]);
@@ -87,11 +63,6 @@ export const TripProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     } else {
       setTrips([]);
       setError(null);
-      try {
-        localStorage.removeItem(TRIPS_STORAGE_KEY);
-      } catch {
-        // Ignorar error de almacenamiento
-      }
     }
   }, [isAuthenticated, isAuthChecking, refreshTrips]);
 
@@ -105,15 +76,7 @@ export const TripProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     setError(null);
     try {
       const newTrip = await tripService.publishTripApi(tripData);
-      setTrips((prevTrips) => {
-        const next = [newTrip, ...prevTrips.filter((t) => t.id !== newTrip.id)];
-        try {
-          localStorage.setItem(TRIPS_STORAGE_KEY, JSON.stringify(next));
-        } catch {
-          // Ignorar error de almacenamiento
-        }
-        return next;
-      });
+      setTrips((prevTrips) => [newTrip, ...prevTrips.filter((t) => t.id !== newTrip.id)]);
       return newTrip;
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Error al publicar el viaje';
@@ -164,21 +127,16 @@ export const TripProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     try {
       const updatedTrip = await tripService.cancelTripApi(tripId);
       setTrips((prevTrips) =>
-        prevTrips.map((trip) => (trip.id === tripId ? updatedTrip : trip))
-      );
-    } catch (err: unknown) {
-      if (err instanceof ApiClientError && (err.code === 'UNAUTHORIZED' || err.status === 401)) {
-        setError(err.message);
-        throw err;
-      }
-      const msg = err instanceof Error ? err.message : 'Error al cancelar el viaje';
-      setError(msg);
-      // Fallback local en caso de error no relacionado con autenticación
-      setTrips((prevTrips) =>
         prevTrips.map((trip) =>
-          trip.id === tripId ? { ...trip, status: 'CANCELLED' } : trip
+          trip.id === tripId
+            ? { ...trip, status: updatedTrip.status || 'CANCELLED', availableSeats: 0 }
+            : trip
         )
       );
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Error al cancelar el viaje';
+      setError(msg);
+      throw err;
     } finally {
       setIsLoading(false);
     }

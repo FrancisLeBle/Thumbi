@@ -1,6 +1,11 @@
 import { apiClient } from './apiClient';
 import { requireActiveSession } from './authService';
-import type { Booking, PlatformPricingConfig, BookingPricingQuote } from '../types';
+import type {
+  Booking,
+  PlatformPricingConfig,
+  BookingPricingQuote,
+  RefundBreakdown,
+} from '../types';
 
 export interface CreateBookingPayload {
   tripId: string;
@@ -16,6 +21,12 @@ export interface ConfirmPaymentResponse {
   message: string;
   status: string;
   booking: Booking;
+}
+
+export interface CancelBookingResponse {
+  message: string;
+  status?: string;
+  refund?: RefundBreakdown | null;
 }
 
 export interface ContactLinkResponse {
@@ -56,9 +67,24 @@ export async function confirmPayment(
   paymentRef?: string
 ): Promise<ConfirmPaymentResponse> {
   requireActiveSession('Debes iniciar sesión para confirmar el pago.');
+  const resolvedRef = paymentRef || `pay-escrow-${Date.now()}`;
   return apiClient.post<ConfirmPaymentResponse>(`/v1/bookings/${bookingId}/confirm-payment`, {
-    payment_ref: paymentRef || `pay-escrow-${Date.now()}`,
+    payment_gateway_ref: resolvedRef,
+    payment_ref: resolvedRef,
   });
+}
+
+/**
+ * Consulta el estado actualizado de una reserva específica.
+ * Endpoint: GET /v1/bookings/:id
+ */
+export async function getBookingById(bookingId: string): Promise<Booking> {
+  requireActiveSession('Debes iniciar sesión para consultar la reserva.');
+  const res = await apiClient.get<Booking | BookingResponse>(`/v1/bookings/${bookingId}`);
+  if ('booking' in res && res.booking) {
+    return res.booking;
+  }
+  return res as Booking;
 }
 
 /**
@@ -80,12 +106,17 @@ export async function getMyBookings(): Promise<MyBookingsResponse> {
 }
 
 /**
- * Cancela una reserva existente.
- * Endpoint: DELETE /v1/bookings/:id
+ * Cancela una reserva existente aplicando la política de reembolso en Escrow.
+ * Endpoint: POST /v1/bookings/:id/cancel
  */
-export async function cancelBooking(bookingId: string): Promise<void> {
+export async function cancelBooking(
+  bookingId: string,
+  reason = 'Cancelado por el usuario'
+): Promise<CancelBookingResponse> {
   requireActiveSession('Debes iniciar sesión para cancelar la reserva.');
-  await apiClient.delete(`/v1/bookings/${bookingId}`);
+  return apiClient.post<CancelBookingResponse>(`/v1/bookings/${bookingId}/cancel`, {
+    reason,
+  });
 }
 
 /**
@@ -112,6 +143,7 @@ export async function quoteBookingPrice(
 export const bookingService = {
   createBooking,
   confirmPayment,
+  getBookingById,
   getContactLink,
   getMyBookings,
   cancelBooking,

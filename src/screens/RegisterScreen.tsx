@@ -72,7 +72,9 @@ export const RegisterScreen: React.FC<RegisterScreenProps> = ({
       });
 
       setToast({
-        message: '¡Registro exitoso! Pasando a verificación de identidad.',
+        message: response.verificationEmailSent
+          ? '¡Registro exitoso! Te enviamos un correo de verificación mientras completas tu identidad.'
+          : '¡Registro exitoso! Pasando a verificación de identidad.',
         type: 'success',
       });
 
@@ -242,9 +244,10 @@ export const RegisterScreen: React.FC<RegisterScreenProps> = ({
                     className="w-full h-11 pl-10 pr-10 text-sm bg-gray-100 border border-transparent rounded-xl text-gray-900 focus:bg-white focus:border-[#00A896] focus:outline-none transition-all"
                     id="password"
                     name="password"
-                    placeholder="••••••••"
+                    placeholder="Mínimo 8 caracteres"
                     type={showPassword ? 'text' : 'password'}
                     autoComplete="new-password"
+                    minLength={8}
                     required
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}

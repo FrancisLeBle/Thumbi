@@ -3,13 +3,9 @@ import { AlertTriangle, X, Loader2, ShieldAlert } from 'lucide-react';
 import { disputeService } from '../services/disputeService';
 import { ApiClientError } from '../services/apiClient';
 import { getErrorMessage } from '../utils/errorHelpers';
-import { Dispute } from '../types';
+import { Dispute, DisputeReason } from '../types';
 
-export type DisputeReason =
-  | 'TRIP_CANCELLED'
-  | 'DRIVER_NO_SHOW'
-  | 'SAFETY_CONCERN'
-  | 'OTHER';
+export type { DisputeReason };
 
 export interface CreateDisputeModalProps {
   isOpen: boolean;
@@ -20,9 +16,12 @@ export interface CreateDisputeModalProps {
 }
 
 const REASON_OPTIONS: { value: DisputeReason; label: string }[] = [
-  { value: 'TRIP_CANCELLED', label: 'Viaje cancelado por el conductor' },
-  { value: 'DRIVER_NO_SHOW', label: 'El conductor no se presentó (No Show)' },
-  { value: 'SAFETY_CONCERN', label: 'Problemas de seguridad o conducta indebida' },
+  { value: 'NO_SHOW', label: 'El conductor o pasajero no se presentó (No Show)' },
+  { value: 'ROUTE_DEVIATION', label: 'Desvío injustificado de la ruta acordada' },
+  { value: 'RECKLESS_DRIVING', label: 'Conducción imprudente o problemas de seguridad' },
+  { value: 'VEHICLE_MISMATCH', label: 'El vehículo no coincide con el informado' },
+  { value: 'PASSENGER_MISCONDUCT', label: 'Conducta indebida de un pasajero' },
+  { value: 'EXTRA_CHARGE_REQUESTED', label: 'Solicitud de cobro adicional fuera de la app' },
   { value: 'OTHER', label: 'Otro motivo' },
 ];
 
@@ -33,7 +32,7 @@ export const CreateDisputeModal: React.FC<CreateDisputeModalProps> = ({
   onSuccess,
   showToast,
 }) => {
-  const [reason, setReason] = useState<DisputeReason>('TRIP_CANCELLED');
+  const [reason, setReason] = useState<DisputeReason>('NO_SHOW');
   const [description, setDescription] = useState<string>('');
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [touched, setTouched] = useState<boolean>(false);

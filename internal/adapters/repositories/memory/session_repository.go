@@ -102,6 +102,25 @@ func (r *SessionRepository) Delete(ctx context.Context, sessionID uuid.UUID) err
 	return nil
 }
 
+// DeleteByUserID revoca todas las sesiones activas pertenecientes a un usuario.
+func (r *SessionRepository) DeleteByUserID(ctx context.Context, userID uuid.UUID) error {
+	if userID == uuid.Nil {
+		return nil
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	for id, item := range r.byID {
+		if item.session != nil && item.session.UserID == userID {
+			delete(r.byToken, item.session.Token)
+			delete(r.byID, id)
+		}
+	}
+
+	return nil
+}
+
 // Close detiene la goroutine de limpieza periódica de forma idempotente.
 func (r *SessionRepository) Close() {
 	r.closeOnce.Do(func() {

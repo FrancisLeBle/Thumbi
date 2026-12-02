@@ -1,5 +1,5 @@
 # Production runtime secret-injection overlay for Docker Compose / Swarm.
-# Usage (once mock adapters are replaced with real production providers):
+# Usage:
 #   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
 #
 # Secrets are mounted read-only under /run/secrets/* at container runtime
@@ -14,6 +14,20 @@ services:
       - WEBHOOK_SECRET_FILE=/run/secrets/webhook_secret
       - GOOGLE_CLIENT_ID_FILE=/run/secrets/google_client_id
       - APPLE_CLIENT_ID_FILE=/run/secrets/apple_client_id
+      - PAYMENT_PROVIDER=mercadopago
+      - MERCADOPAGO_ACCESS_TOKEN_FILE=/run/secrets/mercadopago_access_token
+      - MERCADOPAGO_WEBHOOK_SECRET_FILE=/run/secrets/mercadopago_webhook_secret
+      - MERCADOPAGO_SANDBOX=${MERCADOPAGO_SANDBOX:-false}
+      - API_PUBLIC_URL=${API_PUBLIC_URL:?Set API_PUBLIC_URL for Mercado Pago webhooks}
+      - EMAIL_PROVIDER=${EMAIL_PROVIDER:-brevo}
+      - EMAIL_FROM_ADDRESS=${EMAIL_FROM_ADDRESS:?Set verified EMAIL_FROM_ADDRESS for production}
+      - EMAIL_FROM_NAME=${EMAIL_FROM_NAME:-Thumbi}
+      - EMAIL_API_KEY_FILE=/run/secrets/email_api_key
+      - STORAGE_PROVIDER=${STORAGE_PROVIDER:-local}
+      - STORAGE_LOCAL_DIR=${STORAGE_LOCAL_DIR:-/app/storage/documents}
+      - STORAGE_BUCKET=${STORAGE_BUCKET:-}
+      - STORAGE_ENDPOINT=${STORAGE_ENDPOINT:-}
+      - STORAGE_REGION=${STORAGE_REGION:-auto}
       - OSRM_BASE_URL=${OSRM_BASE_URL:?Set OSRM_BASE_URL for production}
       - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:?Set ALLOWED_ORIGINS for production}
       - APP_URL=${APP_URL:?Set APP_URL for production}
@@ -22,7 +36,12 @@ services:
       - webhook_secret
       - google_client_id
       - apple_client_id
+      - mercadopago_access_token
+      - mercadopago_webhook_secret
+      - email_api_key
     read_only: true
+    tmpfs:
+      - /tmp
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -47,3 +66,9 @@ secrets:
     file: ./secrets/google_client_id.txt
   apple_client_id:
     file: ./secrets/apple_client_id.txt
+  mercadopago_access_token:
+    file: ./secrets/mercadopago_access_token.txt
+  mercadopago_webhook_secret:
+    file: ./secrets/mercadopago_webhook_secret.txt
+  email_api_key:
+    file: ./secrets/email_api_key.txt

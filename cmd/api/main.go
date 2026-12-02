@@ -14,12 +14,14 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/thumbi/backend/configs"
-	"github.com/thumbi/backend/internal/adapters/external/biometrics"
+	adapterCrypto "github.com/thumbi/backend/internal/adapters/external/crypto"
+	adapterEmail "github.com/thumbi/backend/internal/adapters/external/email"
 	"github.com/thumbi/backend/internal/adapters/external/notifier"
 	"github.com/thumbi/backend/internal/adapters/external/oauth"
 	"github.com/thumbi/backend/internal/adapters/external/payment"
 	"github.com/thumbi/backend/internal/adapters/external/ratelimit"
 	"github.com/thumbi/backend/internal/adapters/external/routing"
+	adapterStorage "github.com/thumbi/backend/internal/adapters/external/storage"
 	adapterHttp "github.com/thumbi/backend/internal/adapters/handlers/http"
 	"github.com/thumbi/backend/internal/adapters/handlers/http/middleware"
 	"github.com/thumbi/backend/internal/adapters/repositories/postgres"
@@ -37,11 +39,20 @@ func main() {
 		log.Fatalf("[FATAL] Error cargando configuración (fail-fast): %v", err)
 	}
 
-	if cfg.IsProduction() {
-		log.Fatalf("[FATAL] Arranque bloqueado en ENV=production: los adaptadores de pagos, biometría y notificaciones siguen usando implementaciones simuladas (MockPaymentGateway, MockBiometricsProvider, PushNotifier). Reemplácelos por proveedores productivos con credenciales reales antes de habilitar producción.")
+	allowedOrigins := collectAllowedOrigins(cfg)
+	if err := validateProductionWiring(cfg, allowedOrigins); err != nil {
+		log.Fatalf("[FATAL] Arranque bloqueado en ENV=production: %v", err)
 	}
 
-	log.Printf("[INFO] Entorno: %s | Puerto: %s | TTL Sesión: %v", cfg.Environment, cfg.Port, cfg.SessionTTL)
+	log.Printf(
+		"[INFO] Entorno: %s | Puerto: %s | TTL Sesión: %v | Pagos: %s | Email: %s | Storage: %s",
+		cfg.Environment,
+		cfg.Port,
+		cfg.SessionTTL,
+		cfg.PaymentProvider,
+		cfg.EmailProvider,
+		cfg.StorageProvider,
+	)
 
 	// 2. Conexión a Base de Datos PostgreSQL con pgxpool
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -85,34 +96,83 @@ func main() {
 	disputeRepo := postgres.NewDisputeRepository(dbPool)
 	identityRepo := postgres.NewIdentityRepository(dbPool)
 	sessionRepo := postgres.NewSessionRepository(dbPool)
+	authTokenRepo := postgres.NewAuthTokenRepository(dbPool)
 	pricingConfigRepo := postgres.NewPricingConfigRepository(dbPool)
+	notificationRepo := postgres.NewNotificationRepository(dbPool)
+	userSettingsRepo := postgres.NewUserSettingsRepository(dbPool)
 
-	// 3.2 Proveedores Externos (OAuth, Biometría, Notificaciones, Ruteo OSRM, Pasarela de Pagos)
+	// 3.2 Proveedores Externos (OAuth, Email $0, Biometría, Notificaciones, Ruteo OSRM, Pasarela de Pagos)
 	googleProvider := oauth.NewGoogleOAuthProviderWithEnv(cfg.GoogleClientID, cfg.Environment)
 	appleProvider := oauth.NewAppleOAuthProviderWithEnv(cfg.AppleClientID, cfg.Environment)
 	socialProviders := []ports.OAuthProvider{googleProvider, appleProvider}
 
-	biometricsProvider := biometrics.NewMockBiometricsProvider()
-	notifierService := notifier.NewPushNotifier()
+	emailSender := adapterEmail.NewEmailSender(adapterEmail.Config{
+		Provider:    cfg.EmailProvider,
+		APIKey:      cfg.EmailAPIKey,
+		FromAddress: cfg.EmailFromAddress,
+		FromName:    cfg.EmailFromName,
+		BaseURL:     cfg.EmailAPIBaseURL,
+	})
+	passwordHasher := adapterCrypto.NewBcryptHasher()
+
+	docStorage, err := adapterStorage.NewDocumentStorage(adapterStorage.Config{
+		Provider:        cfg.StorageProvider,
+		LocalDir:        cfg.StorageLocalDir,
+		Bucket:          cfg.StorageBucket,
+		Endpoint:        cfg.StorageEndpoint,
+		Region:          cfg.StorageRegion,
+		AccessKeyID:     cfg.StorageAccessKeyID,
+		SecretAccessKey: cfg.StorageSecretAccessKey,
+		PublicBaseURL:   cfg.StoragePublicBaseURL,
+	})
+	if err != nil {
+		log.Fatalf("[FATAL] Error inicializando almacenamiento documental ($0): %v", err)
+	}
+	notifierService := notifier.NewPersistentPushNotifier(notificationRepo)
 	routingProvider := routing.NewOSRMProvider(cfg.OSRMBaseURL, routing.NewSecureHTTPClient(6*time.Second))
-	paymentGateway := payment.NewMockPaymentGateway()
+
+	var paymentGateway ports.PaymentGateway
+	if strings.EqualFold(strings.TrimSpace(cfg.PaymentProvider), "mercadopago") {
+		mpGateway, err := payment.NewMercadoPagoGateway(payment.MercadoPagoConfig{
+			AccessToken:  cfg.MercadoPagoAccessToken,
+			BaseURL:      cfg.MercadoPagoBaseURL,
+			AppURL:       cfg.AppURL,
+			APIPublicURL: cfg.APIPublicURL,
+			SandboxMode:  cfg.MercadoPagoSandbox,
+			HTTPClient:   routing.NewSecureHTTPClient(10 * time.Second),
+		})
+		if err != nil {
+			log.Fatalf("[FATAL] Error inicializando adaptador de pagos Mercado Pago: %v", err)
+		}
+		paymentGateway = mpGateway
+		log.Printf("[INFO] Pasarela de pagos inicializada: Mercado Pago (sandbox=%v).", cfg.MercadoPagoSandbox)
+	} else {
+		paymentGateway = payment.NewMockPaymentGateway()
+		log.Println("[INFO] Pasarela de pagos inicializada: MockPaymentGateway (solo local/development).")
+	}
 
 	// 3.3 Casos de Uso / Servicios del Dominio (sesiones con tokens opacos aleatorios de 20 min TTL según RF-04)
-	authService := services.NewAuthService(
+	authService := services.NewAuthServiceWithOptions(
 		userRepo,
 		sessionRepo,
 		socialProviders,
 		identityRepo,
+		services.WithAuthTokenRepository(authTokenRepo),
+		services.WithEmailSender(emailSender),
+		services.WithPasswordHasher(passwordHasher),
+		services.WithAuthAppURL(cfg.AppURL),
+		services.WithAuthTokenTTLs(cfg.EmailVerifyTTL, cfg.PasswordResetTTL),
 	)
 	kycService := services.NewKYCService(
 		userRepo,
 		kycRepo,
-		biometricsProvider,
+		docStorage,
 		notifierService,
 	)
 	vehicleService := services.NewVehicleService(
 		userRepo,
 		vehicleRepo,
+		docStorage,
 		notifierService,
 	)
 	pricingCalculator := services.NewPricingCalculator()
@@ -125,6 +185,7 @@ func main() {
 		bookingRepo,
 		escrowRepo,
 		pricingConfigRepo,
+		unitOfWork,
 	)
 	settlementService := services.NewSettlementService(
 		escrowRepo,
@@ -169,6 +230,11 @@ func main() {
 		pricingConfigRepo,
 		tripRepo,
 	)
+	notificationSettingsService := services.NewNotificationSettingsService(
+		notificationRepo,
+		userSettingsRepo,
+		userRepo,
+	)
 
 	// 3.5 Handlers y Middleware HTTP
 	authHandler := adapterHttp.NewAuthHandler(authService)
@@ -179,6 +245,7 @@ func main() {
 	reviewHandler := adapterHttp.NewReviewHandler(reputationService)
 	disputeHandler := adapterHttp.NewDisputeHandler(disputeService)
 	pricingHandler := adapterHttp.NewPricingHandler(platformPricingService)
+	userSettingsHandler := adapterHttp.NewUserSettingsHandler(notificationSettingsService)
 	healthHandler := adapterHttp.NewHealthHandler(dbPool)
 	authMiddleware := middleware.AuthMiddleware(authService)
 
@@ -197,33 +264,22 @@ func main() {
 		log.Println("[INFO] Rate Limiter inicializado en memoria local thread-safe (costo cero).")
 	}
 
-	allowedOrigins := []string{}
-	if cfg.AppURL != "" {
-		allowedOrigins = append(allowedOrigins, cfg.AppURL)
-	}
-	if cfg.AllowedOrigins != "" {
-		for _, o := range strings.Split(cfg.AllowedOrigins, ",") {
-			trimmed := strings.TrimSpace(o)
-			if trimmed != "" {
-				allowedOrigins = append(allowedOrigins, trimmed)
-			}
-		}
-	}
-
 	router, err := adapterHttp.SetupRouter(adapterHttp.RouterConfig{
-		AuthHandler:    authHandler,
-		KYCHandler:     kycHandler,
-		VehicleHandler: vehicleHandler,
-		TripHandler:    tripHandler,
-		BookingHandler: bookingHandler,
-		ReviewHandler:  reviewHandler,
-		DisputeHandler: disputeHandler,
-		PricingHandler: pricingHandler,
-		HealthHandler:  healthHandler,
-		AuthMiddleware: authMiddleware,
-		RateLimiter:    rateLimiter,
-		WebhookSecret:  cfg.WebhookSecret,
-		AllowedOrigins: allowedOrigins,
+		AuthHandler:              authHandler,
+		KYCHandler:               kycHandler,
+		VehicleHandler:           vehicleHandler,
+		TripHandler:              tripHandler,
+		BookingHandler:           bookingHandler,
+		ReviewHandler:            reviewHandler,
+		DisputeHandler:           disputeHandler,
+		PricingHandler:           pricingHandler,
+		UserSettingsHandler:      userSettingsHandler,
+		HealthHandler:            healthHandler,
+		AuthMiddleware:           authMiddleware,
+		RateLimiter:              rateLimiter,
+		WebhookSecret:            cfg.WebhookSecret,
+		MercadoPagoWebhookSecret: cfg.MercadoPagoWebhookSecret,
+		AllowedOrigins:           allowedOrigins,
 	})
 	if err != nil {
 		log.Fatalf("[FATAL] Error inicializando router HTTP: %v", err)
@@ -280,4 +336,62 @@ func main() {
 
 		log.Println("[INFO] Servidor detenido de manera limpia y segura.")
 	}
+}
+
+func collectAllowedOrigins(cfg *configs.Config) []string {
+	seen := make(map[string]struct{})
+	origins := make([]string, 0)
+
+	add := func(raw string) {
+		trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+		if trimmed == "" {
+			return
+		}
+		if _, exists := seen[trimmed]; exists {
+			return
+		}
+		seen[trimmed] = struct{}{}
+		origins = append(origins, trimmed)
+	}
+
+	add(cfg.AppURL)
+	for _, o := range strings.Split(cfg.AllowedOrigins, ",") {
+		add(o)
+	}
+	return origins
+}
+
+func validateProductionWiring(cfg *configs.Config, allowedOrigins []string) error {
+	if !cfg.IsProduction() {
+		return nil
+	}
+
+	if !strings.EqualFold(strings.TrimSpace(cfg.PaymentProvider), "mercadopago") {
+		return fmt.Errorf(
+			"PAYMENT_PROVIDER=%q usa un adaptador simulado. Configure PAYMENT_PROVIDER=mercadopago con MERCADOPAGO_ACCESS_TOKEN y MERCADOPAGO_WEBHOOK_SECRET reales",
+			cfg.PaymentProvider,
+		)
+	}
+
+	if strings.TrimSpace(cfg.MercadoPagoAccessToken) == "" || strings.TrimSpace(cfg.MercadoPagoWebhookSecret) == "" {
+		return errors.New("MERCADOPAGO_ACCESS_TOKEN y MERCADOPAGO_WEBHOOK_SECRET son obligatorios cuando ENV=production")
+	}
+
+	if strings.EqualFold(strings.TrimSpace(cfg.EmailProvider), "noop") {
+		log.Println("[WARN] EMAIL_PROVIDER=noop en ENV=production: los correos de verificación y recuperación de contraseña no se enviarán hasta configurar EMAIL_PROVIDER=brevo o resend.")
+	}
+
+	if strings.EqualFold(strings.TrimSpace(cfg.StorageProvider), "local") {
+		log.Println("[WARN] STORAGE_PROVIDER=local en ENV=production: monte un volumen persistente o configure STORAGE_PROVIDER=r2 (Cloudflare R2 $0 tier) para evitar pérdida documental entre despliegues.")
+	}
+
+	if cfg.MercadoPagoSandbox {
+		log.Println("[WARN] MERCADOPAGO_SANDBOX=true con ENV=production: verifique si desea operar en modo sandbox o cambie MERCADOPAGO_SANDBOX=false para cobros reales.")
+	}
+
+	if len(allowedOrigins) == 0 {
+		log.Println("[WARN] APP_URL y ALLOWED_ORIGINS están vacíos en ENV=production: los clientes web externos serán rechazados por CORS hasta configurar los orígenes permitidos.")
+	}
+
+	return nil
 }

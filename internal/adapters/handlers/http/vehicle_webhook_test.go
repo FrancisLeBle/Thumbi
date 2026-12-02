@@ -33,20 +33,31 @@ func TestWebhook_VehicleResolution_Security(t *testing.T) {
 	userMap := loginRes["user"].(map[string]interface{})
 	userID := userMap["id"].(string)
 
-	// Aprobar KYC
-	env.biometrics.SetForcedFailure(false, "")
+	// Aprobar KYC manualmente vía Admin
 	kycPayload, _ := json.Marshal(map[string]string{
 		"document_type":      "DNI",
 		"document_number":    "34123456",
-		"front_image_base64": "front_data",
-		"back_image_base64":  "back_data",
-		"selfie_3d_base64":   "selfie_data",
+		"front_image_base64": validTestPNGBase64,
+		"back_image_base64":  validTestPNGBase64,
+		"selfie_3d_base64":   validTestPNGBase64,
 	})
 	reqKYC := httptest.NewRequest(http.MethodPost, "/v1/kyc/submit", bytes.NewReader(kycPayload))
 	reqKYC.Header.Set("Authorization", "Bearer "+token)
 	wKYC := httptest.NewRecorder()
 	env.router.ServeHTTP(wKYC, reqKYC)
-	assert.Equal(t, http.StatusOK, wKYC.Code)
+	assert.Equal(t, http.StatusCreated, wKYC.Code)
+
+	var kycRes map[string]interface{}
+	_ = json.Unmarshal(wKYC.Body.Bytes(), &kycRes)
+	kycID := kycRes["kyc_id"].(string)
+
+	adminToken, _ := env.createAdminSession(t)
+	approveKYCBody, _ := json.Marshal(map[string]interface{}{"approved": true})
+	reqApproveKYC := httptest.NewRequest(http.MethodPost, "/v1/admin/kyc/"+kycID+"/resolve", bytes.NewReader(approveKYCBody))
+	reqApproveKYC.Header.Set("Authorization", "Bearer "+adminToken)
+	wApproveKYC := httptest.NewRecorder()
+	env.router.ServeHTTP(wApproveKYC, reqApproveKYC)
+	assert.Equal(t, http.StatusOK, wApproveKYC.Code)
 
 	// 2. Registrar vehículo -> PENDING_VERIFICATION
 	vehPayload, _ := json.Marshal(map[string]interface{}{
@@ -56,8 +67,9 @@ func TestWebhook_VehicleResolution_Security(t *testing.T) {
 		"plate_number":          "AF999ZZ",
 		"color":                 "Blanco",
 		"seat_capacity":         4,
-		"driver_license_base64": "license_b64",
-		"vehicle_cedula_base64": "cedula_b64",
+		"driver_license_base64": validTestPNGBase64,
+		"vehicle_cedula_base64": validTestPNGBase64,
+		"insurance_base64":      validTestPNGBase64,
 	})
 	reqVeh := httptest.NewRequest(http.MethodPost, "/v1/vehicles/register", bytes.NewReader(vehPayload))
 	reqVeh.Header.Set("Authorization", "Bearer "+token)

@@ -79,11 +79,24 @@ type RoutingProvider interface {
 
 // PaymentIntentResult resultado de la inicialización de intención de cobro con pasarela de pagos
 type PaymentIntentResult struct {
-	GatewayRef   string
-	ClientSecret string
-	Amount       domain.Money
-	Currency     domain.Currency
-	Status       string // Ej: requires_payment_method, succeeded, pending
+	GatewayRef        string
+	ClientSecret      string
+	CheckoutURL       string
+	ExternalReference string
+	Amount            domain.Money
+	Currency          domain.Currency
+	Status            string // Ej: requires_payment_method, succeeded, pending
+}
+
+// VerifiedPayment representa la respuesta autoritativa verificada directamente contra la pasarela de pagos
+type VerifiedPayment struct {
+	PaymentID         string
+	PreferenceID      string
+	ExternalReference string
+	Status            string
+	Amount            domain.Money
+	Currency          domain.Currency
+	Approved          bool
 }
 
 // RefundResult resultado de la solicitud de reintegro ante la pasarela
@@ -100,9 +113,32 @@ type PaymentGateway interface {
 	ProcessRefund(ctx context.Context, gatewayRef string, amount domain.Money, reason string) (*RefundResult, error)
 }
 
+// PaymentVerifier permite consultar de forma autoritativa un pago en la pasarela para validar monto, moneda y referencia externa
+type PaymentVerifier interface {
+	VerifyPayment(ctx context.Context, paymentRef string) (*VerifiedPayment, error)
+}
+
 // RateLimiter define el contrato para limitación de tasa y protección contra abusos/DoS
 type RateLimiter interface {
 	// Allow verifica si la clave identificadora (IP o User ID) puede realizar una solicitud según el límite y ventana temporal.
 	// Retorna allowed (true/false), remaining (solicitudes restantes), resetDuration (tiempo restante de la ventana), y error si lo hubiere.
 	Allow(ctx context.Context, key string, limit int, window time.Duration) (allowed bool, remaining int, resetDuration time.Duration, err error)
 }
+
+// EmailSender define el contrato de envío de correos transaccionales ($0 tier vía Brevo/Resend o no-op en local/test).
+type EmailSender interface {
+	SendVerificationEmail(ctx context.Context, toEmail, firstName, verifyURL, token string) error
+	SendPasswordResetEmail(ctx context.Context, toEmail, firstName, resetURL, token string) error
+}
+
+// PasswordHasher define el contrato criptográfico para hashing y verificación segura de contraseñas.
+type PasswordHasher interface {
+	Hash(password string) (string, error)
+	Compare(hash, password string) error
+}
+
+// DocumentStorage abstrae el almacenamiento de documentos KYC y vehiculares ($0 local disk o S3/Cloudflare R2).
+type DocumentStorage interface {
+	SaveDocument(ctx context.Context, category string, ownerID uuid.UUID, docName string, base64OrDataURL string) (string, error)
+}
+

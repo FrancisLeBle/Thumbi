@@ -1,17 +1,21 @@
-import React, { useState } from 'react';
-import { Loader2 } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { Loader2, KeyRound, X } from 'lucide-react';
 import { authService, AuthResponse } from '../services/authService';
 import { ApiClientError } from '../services/apiClient';
 import { getErrorMessage } from '../utils/errorHelpers';
 import { Toast } from '../components/Toast';
 
 export interface LoginScreenProps {
+  initialResetToken?: string | null;
+  onResetTokenConsumed?: () => void;
   onLoginSuccess?: (authData: AuthResponse) => void;
   onNavigateToRegister?: () => void;
   onNavigateToWelcome?: () => void;
 }
 
 export const LoginScreen: React.FC<LoginScreenProps> = ({
+  initialResetToken,
+  onResetTokenConsumed,
   onLoginSuccess,
   onNavigateToRegister,
   onNavigateToWelcome,
@@ -20,10 +24,28 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   const [password, setPassword] = useState<string>('');
   const [showPassword, setShowPassword] = useState<boolean>(false);
   const [isLoading, setIsLoading] = useState<boolean>(false);
+  const [isRecoveryOpen, setIsRecoveryOpen] = useState<boolean>(Boolean(initialResetToken));
+  const [recoveryStep, setRecoveryStep] = useState<'request' | 'reset'>(
+    initialResetToken ? 'reset' : 'request'
+  );
+  const [recoveryEmail, setRecoveryEmail] = useState<string>('');
+  const [resetToken, setResetToken] = useState<string>(initialResetToken || '');
+  const [newResetPassword, setNewResetPassword] = useState<string>('');
+  const [confirmResetPassword, setConfirmResetPassword] = useState<string>('');
+  const [isRecoverySubmitting, setIsRecoverySubmitting] = useState<boolean>(false);
+  const [recoveryError, setRecoveryError] = useState<string | null>(null);
   const [toast, setToast] = useState<{
     message: string;
     type: 'error' | 'success';
   } | null>(null);
+
+  useEffect(() => {
+    if (initialResetToken) {
+      setResetToken(initialResetToken);
+      setRecoveryStep('reset');
+      setIsRecoveryOpen(true);
+    }
+  }, [initialResetToken]);
 
   const handleBack = () => {
     if (onNavigateToWelcome) {
@@ -79,20 +101,89 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     }
   };
 
-  const handleSocialLogin = async (provider: 'Google' | 'Apple') => {
-    if (isLoading) return;
-    setToast({
-      message: `Conecta el SDK nativo de ${provider} Sign-In para obtener el id_token OAuth.`,
-      type: 'error',
-    });
+  const handleOpenForgotPassword = (e: React.MouseEvent) => {
+    e.preventDefault();
+    setRecoveryEmail(email.trim());
+    setRecoveryError(null);
+    setRecoveryStep('request');
+    setIsRecoveryOpen(true);
   };
 
-  const handleForgotPassword = (e: React.MouseEvent) => {
+  const handleCloseRecovery = () => {
+    setIsRecoveryOpen(false);
+    setRecoveryError(null);
+    if (initialResetToken && onResetTokenConsumed) {
+      onResetTokenConsumed();
+    }
+  };
+
+  const handleRequestPasswordReset = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    setToast({
-      message: 'Te hemos enviado un correo para restablecer tu contraseña.',
-      type: 'success',
-    });
+    if (isRecoverySubmitting) return;
+    if (!recoveryEmail.trim()) {
+      setRecoveryError('Ingresa el correo electrónico de tu cuenta.');
+      return;
+    }
+
+    setIsRecoverySubmitting(true);
+    setRecoveryError(null);
+    try {
+      await authService.forgotPassword(recoveryEmail.trim());
+      setToast({
+        message: 'Si el correo está registrado, enviamos instrucciones para restablecer tu contraseña.',
+        type: 'success',
+      });
+      setRecoveryStep('reset');
+    } catch (err: unknown) {
+      const message =
+        err instanceof ApiClientError
+          ? getErrorMessage(err.code, err.message)
+          : 'No pudimos procesar la solicitud. Inténtalo nuevamente.';
+      setRecoveryError(message);
+    } finally {
+      setIsRecoverySubmitting(false);
+    }
+  };
+
+  const handleConfirmPasswordReset = async (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (isRecoverySubmitting) return;
+
+    if (!resetToken.trim()) {
+      setRecoveryError('Ingresa el código o token recibido por correo.');
+      return;
+    }
+    if (newResetPassword.length < 8) {
+      setRecoveryError('La nueva contraseña debe tener al menos 8 caracteres.');
+      return;
+    }
+    if (newResetPassword !== confirmResetPassword) {
+      setRecoveryError('Las contraseñas ingresadas no coinciden.');
+      return;
+    }
+
+    setIsRecoverySubmitting(true);
+    setRecoveryError(null);
+    try {
+      await authService.resetPassword(resetToken.trim(), newResetPassword);
+      setIsRecoveryOpen(false);
+      setResetToken('');
+      setNewResetPassword('');
+      setConfirmResetPassword('');
+      onResetTokenConsumed?.();
+      setToast({
+        message: 'Contraseña restablecida con éxito. Ya puedes iniciar sesión.',
+        type: 'success',
+      });
+    } catch (err: unknown) {
+      const message =
+        err instanceof ApiClientError
+          ? getErrorMessage(err.code, err.message)
+          : 'No se pudo restablecer la contraseña.';
+      setRecoveryError(message);
+    } finally {
+      setIsRecoverySubmitting(false);
+    }
   };
 
   return (
@@ -267,7 +358,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                 <div className="flex justify-end mt-2">
                   <button
                     type="button"
-                    onClick={handleForgotPassword}
+                    onClick={handleOpenForgotPassword}
                     className="text-[13px] font-semibold text-[#00A896] hover:text-[#028090] transition-colors cursor-pointer"
                   >
                     ¿Olvidaste tu contraseña?
@@ -294,56 +385,6 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                 </button>
               </div>
             </form>
-
-            {/* Divider sutil */}
-            <div className="relative my-6 flex items-center justify-center">
-              <div className="border-t border-gray-100 w-full" />
-              <span className="bg-white px-3 text-[12px] text-[#9CA3AF] uppercase tracking-wider font-medium absolute">
-                o
-              </span>
-            </div>
-
-            {/* Botones de acceso rápido social */}
-            <div className="grid grid-cols-2 gap-3">
-              <button
-                type="button"
-                onClick={() => handleSocialLogin('Google')}
-                disabled={isLoading}
-                className="h-[46px] border border-gray-200 rounded-xl bg-white hover:bg-gray-50 flex items-center justify-center space-x-2 text-[13px] font-semibold text-[#1A1A1A] transition-colors cursor-pointer"
-              >
-                <svg className="w-4 h-4" viewBox="0 0 24 24">
-                  <path
-                    d="M12 5c1.6 0 3 .6 4.1 1.7l3.1-3.1C17.3 1.8 14.8 1 12 1 7.4 1 3.5 3.6 1.6 7.4l3.7 2.9C6.2 7.3 8.9 5 12 5z"
-                    fill="#EA4335"
-                  />
-                  <path
-                    d="M23.5 12.3c0-.8-.1-1.6-.2-2.3H12v4.5h6.5c-.3 1.5-1.1 2.8-2.4 3.7l3.7 2.9c2.2-2 3.7-5 3.7-8.8z"
-                    fill="#4285F4"
-                  />
-                  <path
-                    d="M5.3 14.7c-.2-.7-.4-1.5-.4-2.7 0-1.1.2-2 .4-2.7L1.6 6.4C.6 8.3 0 10.5 0 12.8s.6 4.5 1.6 6.4l3.7-4.5z"
-                    fill="#FBBC05"
-                  />
-                  <path
-                    d="M12 23.5c3.2 0 6-1.1 8-3l-3.7-2.9c-1.1.7-2.5 1.2-4.3 1.2-3.1 0-5.8-2.3-6.7-5.3L1.6 18.2C3.5 22 7.4 24.6 12 24.6z"
-                    fill="#34A853"
-                  />
-                </svg>
-                <span>Google</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => handleSocialLogin('Apple')}
-                disabled={isLoading}
-                className="h-[46px] border border-gray-200 rounded-xl bg-white hover:bg-gray-50 flex items-center justify-center space-x-2 text-[13px] font-semibold text-[#1A1A1A] transition-colors cursor-pointer"
-              >
-                <svg className="w-4 h-4 fill-current" viewBox="0 0 24 24">
-                  <path d="M18.71 19.5c-.83 1.24-1.71 2.45-3.05 2.47-1.34.03-1.77-.79-3.29-.79-1.53 0-2 .77-3.27.82-1.31.05-2.3-1.32-3.14-2.53C4.25 17 2.94 12.45 4.7 9.39c.87-1.52 2.43-2.48 4.12-2.51 1.28-.02 2.5.87 3.29.87.78 0 2.26-1.07 3.81-.91.65.03 2.47.26 3.64 1.98-.09.06-2.17 1.28-2.15 3.81.03 3.02 2.65 4.03 2.68 4.04-.03.07-.42 1.44-1.38 2.83M15.97 6.84c.62-.75 1.04-1.8 0.93-2.84-.9.04-2 .6-2.64 1.34-.56.65-.05 1.71.07 2.73 1.01.08 2.02-.48 2.64-1.23" />
-                </svg>
-                <span>Apple</span>
-              </button>
-            </div>
           </div>
         </div>
 
@@ -362,6 +403,162 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
           </p>
         </footer>
       </main>
+
+      {/* Modal: Recuperar / Restablecer Contraseña */}
+      {isRecoveryOpen && (
+        <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-xs flex items-end sm:items-center justify-center p-4">
+          <div className="bg-white w-full max-w-md rounded-2xl p-5 shadow-xl border border-gray-100">
+            <div className="flex items-center justify-between pb-3 border-b border-gray-100">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-lg bg-[#E6F7F5] text-[#00A896] flex items-center justify-center">
+                  <KeyRound className="w-4 h-4" />
+                </div>
+                <h2 className="text-base font-bold text-[#1A1A1A]">
+                  {recoveryStep === 'request' ? 'Recuperar contraseña' : 'Establecer nueva contraseña'}
+                </h2>
+              </div>
+              <button
+                type="button"
+                aria-label="Cerrar"
+                onClick={handleCloseRecovery}
+                className="w-8 h-8 rounded-full text-gray-400 hover:bg-gray-100 flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {recoveryError && (
+              <div className="mt-3 p-2.5 bg-red-50 border border-red-200 rounded-xl text-xs text-red-600 font-medium">
+                {recoveryError}
+              </div>
+            )}
+
+            {recoveryStep === 'request' ? (
+              <form onSubmit={handleRequestPasswordReset} className="space-y-3.5 mt-4">
+                <p className="text-xs text-[#6B7280] leading-relaxed">
+                  Ingresa tu correo electrónico y te enviaremos un enlace o código temporal para restablecer tu contraseña.
+                </p>
+                <div>
+                  <label className="block text-xs font-semibold text-[#1A1A1A] mb-1" htmlFor="recovery-email">
+                    Correo electrónico
+                  </label>
+                  <input
+                    id="recovery-email"
+                    type="email"
+                    autoComplete="email"
+                    required
+                    value={recoveryEmail}
+                    onChange={(e) => setRecoveryEmail(e.target.value)}
+                    placeholder="tu@correo.com"
+                    className="w-full h-11 px-3.5 text-sm bg-[#F7F9FA] border border-gray-200 rounded-xl focus:outline-none focus:border-[#00A896] focus:bg-white"
+                  />
+                </div>
+                <div className="flex items-center justify-between pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRecoveryError(null);
+                      setRecoveryStep('reset');
+                    }}
+                    className="text-xs font-semibold text-[#00A896] hover:text-[#028090] cursor-pointer"
+                  >
+                    Ya tengo un código
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={isRecoverySubmitting}
+                    className="px-4 h-10 bg-[#00A896] hover:bg-[#028090] text-white text-xs font-bold rounded-xl flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    {isRecoverySubmitting ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                        <span>Enviando...</span>
+                      </>
+                    ) : (
+                      'Enviar enlace'
+                    )}
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <form onSubmit={handleConfirmPasswordReset} className="space-y-3 mt-4">
+                <div>
+                  <label className="block text-xs font-semibold text-[#1A1A1A] mb-1" htmlFor="reset-token">
+                    Código / Token de recuperación
+                  </label>
+                  <input
+                    id="reset-token"
+                    type="text"
+                    required
+                    value={resetToken}
+                    onChange={(e) => setResetToken(e.target.value)}
+                    placeholder="Pega el código del correo"
+                    className="w-full h-11 px-3.5 text-sm bg-[#F7F9FA] border border-gray-200 rounded-xl focus:outline-none focus:border-[#00A896] focus:bg-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[#1A1A1A] mb-1" htmlFor="reset-new-password">
+                    Nueva contraseña
+                  </label>
+                  <input
+                    id="reset-new-password"
+                    type="password"
+                    autoComplete="new-password"
+                    required
+                    minLength={8}
+                    value={newResetPassword}
+                    onChange={(e) => setNewResetPassword(e.target.value)}
+                    placeholder="Mínimo 8 caracteres"
+                    className="w-full h-11 px-3.5 text-sm bg-[#F7F9FA] border border-gray-200 rounded-xl focus:outline-none focus:border-[#00A896] focus:bg-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[#1A1A1A] mb-1" htmlFor="reset-confirm-password">
+                    Confirmar nueva contraseña
+                  </label>
+                  <input
+                    id="reset-confirm-password"
+                    type="password"
+                    autoComplete="new-password"
+                    required
+                    minLength={8}
+                    value={confirmResetPassword}
+                    onChange={(e) => setConfirmResetPassword(e.target.value)}
+                    placeholder="Repetir contraseña"
+                    className="w-full h-11 px-3.5 text-sm bg-[#F7F9FA] border border-gray-200 rounded-xl focus:outline-none focus:border-[#00A896] focus:bg-white"
+                  />
+                </div>
+                <div className="flex items-center justify-between pt-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRecoveryError(null);
+                      setRecoveryStep('request');
+                    }}
+                    className="text-xs font-semibold text-[#6B7280] hover:text-[#1A1A1A] cursor-pointer"
+                  >
+                    Solicitar otro correo
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={isRecoverySubmitting}
+                    className="px-4 h-10 bg-[#00A896] hover:bg-[#028090] text-white text-xs font-bold rounded-xl flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    {isRecoverySubmitting ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                        <span>Guardando...</span>
+                      </>
+                    ) : (
+                      'Restablecer contraseña'
+                    )}
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 };

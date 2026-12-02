@@ -34,20 +34,21 @@ func (r UserRole) String() string {
 	return string(r)
 }
 
-// AuthProvider define los proveedores sociales soportados
+// AuthProvider define los proveedores de autenticación soportados
 type AuthProvider string
 
 const (
 	ProviderGoogle AuthProvider = "GOOGLE"
 	ProviderApple  AuthProvider = "APPLE"
+	ProviderEmail  AuthProvider = "EMAIL"
 )
 
-// IsValid verifica que el proveedor social pertenezca al conjunto admitido.
+// IsValid verifica que el proveedor pertenezca al conjunto admitido.
 func (p AuthProvider) IsValid() bool {
-	return p == ProviderGoogle || p == ProviderApple
+	return p == ProviderGoogle || p == ProviderApple || p == ProviderEmail
 }
 
-// String retorna la representación textual del proveedor social.
+// String retorna la representación textual del proveedor de autenticación.
 func (p AuthProvider) String() string {
 	return string(p)
 }
@@ -81,6 +82,8 @@ func (k KYCStatus) String() string {
 type User struct {
 	ID             uuid.UUID    `json:"id"`
 	Email          string       `json:"email"`
+	EmailVerified  bool         `json:"email_verified"`
+	PasswordHash   string       `json:"-"`
 	FirstName      string       `json:"first_name"`
 	LastName       string       `json:"last_name"`
 	Phone          string       `json:"phone,omitempty"`

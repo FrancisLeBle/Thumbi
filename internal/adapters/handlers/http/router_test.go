@@ -22,9 +22,10 @@ func baseTestRouterConfig() adapterHttp.RouterConfig {
 		TripHandler:    adapterHttp.NewTripHandler(nil),
 		BookingHandler: adapterHttp.NewBookingHandler(nil),
 		ReviewHandler:  adapterHttp.NewReviewHandler(nil),
-		DisputeHandler: adapterHttp.NewDisputeHandler(nil),
-		PricingHandler: adapterHttp.NewPricingHandler(nil),
-		HealthHandler:  adapterHttp.NewHealthHandler(nil),
+		DisputeHandler:      adapterHttp.NewDisputeHandler(nil),
+		PricingHandler:      adapterHttp.NewPricingHandler(nil),
+		UserSettingsHandler: adapterHttp.NewUserSettingsHandler(nil),
+		HealthHandler:       adapterHttp.NewHealthHandler(nil),
 		AuthMiddleware: func(c *gin.Context) {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"code": "UNAUTHORIZED"})
 		},

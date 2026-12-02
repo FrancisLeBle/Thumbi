@@ -172,6 +172,38 @@ func (r *disputeRepository) List(ctx context.Context, limit, offset int) ([]*dom
 	}
 	defer rows.Close()
 
+	return r.scanDisputesRows(rows)
+}
+
+// ListByUserID consulta de forma paginada únicamente las disputas donde el usuario es denunciante, denunciado o conductor del viaje
+func (r *disputeRepository) ListByUserID(ctx context.Context, userID uuid.UUID, limit, offset int) ([]*domain.Dispute, error) {
+	if userID == uuid.Nil {
+		return []*domain.Dispute{}, nil
+	}
+	query := `
+		SELECT 
+			d.id, d.escrow_transaction_id, d.booking_id, d.trip_id,
+			d.reporter_id, d.defendant_id, d.reason, d.description,
+			d.evidence_urls, d.status, d.admin_notes, d.resolved_by,
+			d.resolved_at, d.created_at, d.updated_at
+		FROM disputes d
+		INNER JOIN trips t ON t.id = d.trip_id
+		WHERE d.reporter_id = $1 OR d.defendant_id = $1 OR t.driver_id = $1
+		ORDER BY d.created_at DESC
+		LIMIT $2 OFFSET $3
+	`
+
+	exec := executor(ctx, r.db)
+	rows, err := exec.Query(ctx, query, userID, limit, offset)
+	if err != nil {
+		return nil, fmt.Errorf("error listando disputas del usuario %s: %w", userID, err)
+	}
+	defer rows.Close()
+
+	return r.scanDisputesRows(rows)
+}
+
+func (r *disputeRepository) scanDisputesRows(rows pgx.Rows) ([]*domain.Dispute, error) {
 	disputes := make([]*domain.Dispute, 0)
 	for rows.Next() {
 		var d domain.Dispute

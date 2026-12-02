@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Calendar,
   ChevronRight,
@@ -10,15 +10,20 @@ import {
   MessageSquare,
   AlertTriangle,
   Loader2,
+  ShieldAlert,
+  X,
 } from 'lucide-react';
 import { CreateDisputeModal } from '../components/CreateDisputeModal';
 import { ContactDriverModal } from '../components/ContactDriverModal';
 import { Toast } from '../components/Toast';
 import { tripService } from '../services/tripService';
-import { ApiClientError } from '../services/apiClient';
+import { bookingService } from '../services/bookingService';
+import { disputeService } from '../services/disputeService';
+import { ApiClientError, hasValidAuthToken } from '../services/apiClient';
 import { getErrorMessage } from '../utils/errorHelpers';
 import { useTripContext, Driver } from '../context/TripContext';
 import { useToast } from '../context/ToastContext';
+import type { Dispute, DisputeStatus } from '../types';
 
 export interface MyTripsScreenProps {
   onNavigateToHome: () => void;
@@ -48,45 +53,67 @@ interface ManagedTrip {
   totalSeats: number;
   occupiedSeats: number;
   pricePerSeat: number;
-  status: 'SCHEDULED' | 'IN_PROGRESS' | 'COMPLETED' | 'CANCELLED';
+  status: 'PUBLISHED' | 'FULL' | 'IN_PROGRESS' | 'COMPLETED' | 'CANCELLED';
   carInfo: string;
   passengers: PassengerItem[];
 }
 
-const normalizeTripStatus = (status?: string): 'SCHEDULED' | 'IN_PROGRESS' | 'COMPLETED' | 'CANCELLED' => {
-  if (status === 'IN_PROGRESS' || status === 'COMPLETED' || status === 'CANCELLED') {
+const DISPUTE_STATUS_LABELS: Record<DisputeStatus, string> = {
+  OPENED: 'Disputa abierta',
+  IN_REVIEW: 'Disputa en revisión',
+  RESOLVED_PASSENGER_REFUND: 'Reembolso aprobado',
+  RESOLVED_DRIVER_PAYOUT: 'Resuelta a favor del conductor',
+  REJECTED: 'Disputa rechazada',
+};
+
+const normalizeTripStatus = (
+  status?: string
+): 'PUBLISHED' | 'FULL' | 'IN_PROGRESS' | 'COMPLETED' | 'CANCELLED' => {
+  if (
+    status === 'FULL' ||
+    status === 'IN_PROGRESS' ||
+    status === 'COMPLETED' ||
+    status === 'CANCELLED'
+  ) {
     return status;
   }
-  return 'SCHEDULED';
+  return 'PUBLISHED';
 };
 
 export const MyTripsScreen: React.FC<MyTripsScreenProps> = ({
   onNavigateToSearch,
   onNavigateToPublish,
-  onNavigateToProfile,
   onRequireAuth,
   initialManageTrip = false,
 }) => {
   // Consumimos el contexto global de viajes y toasts
-  const { trips, cancelTrip, isLoading } = useTripContext();
+  const { trips, cancelTrip, refreshTrips, isLoading } = useTripContext();
   const { showToast: showGlobalToast } = useToast();
 
   // Filtrado dinámico según rol
   const passengerTrips = trips.filter((t) => t.role === 'passenger');
   const driverTrips = trips.filter((t) => t.role === 'driver');
 
+  const isHistoricalStatus = (status?: string) =>
+    status === 'COMPLETED' ||
+    status === 'CANCELLED' ||
+    status === 'CANCELLED_BY_PASSENGER' ||
+    status === 'CANCELLED_BY_DRIVER' ||
+    status === 'EXPIRED' ||
+    status === 'REJECTED';
+
   const upcomingPassengerTrips = passengerTrips.filter(
-    (t) => t.status !== 'COMPLETED' && t.status !== 'CANCELLED'
+    (t) => !isHistoricalStatus(t.status)
   );
   const historyPassengerTrips = passengerTrips.filter(
-    (t) => t.status === 'COMPLETED' || t.status === 'CANCELLED'
+    (t) => isHistoricalStatus(t.status)
   );
 
   const upcomingDriverTrips = driverTrips.filter(
-    (t) => t.status !== 'COMPLETED' && t.status !== 'CANCELLED'
+    (t) => !isHistoricalStatus(t.status)
   );
   const historyDriverTrips = driverTrips.filter(
-    (t) => t.status === 'COMPLETED' || t.status === 'CANCELLED'
+    (t) => isHistoricalStatus(t.status)
   );
 
   // Helper para normalizar conductor
@@ -139,12 +166,28 @@ export const MyTripsScreen: React.FC<MyTripsScreenProps> = ({
   const [isContactModalOpen, setIsContactModalOpen] = useState<boolean>(false);
   const [contactTarget, setContactTarget] = useState<{
     name: string;
-    phone: string;
+    phone?: string;
+    whatsappUrl?: string;
+    bookingPin?: string;
     destination: string;
+    isLoading?: boolean;
+    errorMessage?: string | null;
   } | null>(null);
 
+  const [disputesByBookingId, setDisputesByBookingId] = useState<Record<string, Dispute>>({});
   const [selectedDisputeBookingId, setSelectedDisputeBookingId] = useState<string | null>(null);
   const [isDisputeModalOpen, setIsDisputeModalOpen] = useState<boolean>(false);
+
+  const [reviewTargetBooking, setReviewTargetBooking] = useState<{
+    id: string;
+    driverName: string;
+    destination: string;
+  } | null>(null);
+  const [reviewRating, setReviewRating] = useState<number>(5);
+  const [reviewComment, setReviewComment] = useState<string>('');
+  const [isSubmittingReview, setIsSubmittingReview] = useState<boolean>(false);
+  const [reviewedBookingIds, setReviewedBookingIds] = useState<Record<string, boolean>>({});
+
   const [isUpdatingStatus, setIsUpdatingStatus] = useState<boolean>(false);
 
   const [toast, setToast] = useState<{
@@ -172,6 +215,132 @@ export const MyTripsScreen: React.FC<MyTripsScreenProps> = ({
     };
   });
 
+  useEffect(() => {
+    if (driverTrips.length === 0) return;
+
+    if (!managedTrip) {
+      const firstTrip = driverTrips[0];
+      const drv = getDriverInfo(firstTrip.driver);
+      const occupied = Math.max(0, firstTrip.totalSeats - firstTrip.availableSeats);
+      setManagedTrip({
+        id: firstTrip.id,
+        origin: firstTrip.origin,
+        destination: firstTrip.destination,
+        departureTimeText: `${firstTrip.date} • ${firstTrip.time} hs`,
+        totalSeats: firstTrip.totalSeats,
+        occupiedSeats: occupied,
+        pricePerSeat: firstTrip.price,
+        status: normalizeTripStatus(firstTrip.status),
+        carInfo: drv.vehicle,
+        passengers: [],
+      });
+    }
+
+    if (initialManageTrip) {
+      setActiveTab('driver');
+      setIsManagingView(true);
+    }
+  }, [driverTrips, initialManageTrip, managedTrip]);
+
+  const loadMyDisputes = async () => {
+    if (!hasValidAuthToken()) return;
+    try {
+      const items = await disputeService.listDisputes(50, 0);
+      const nextMap: Record<string, Dispute> = {};
+      for (const item of items) {
+        if (item.bookingId) {
+          nextMap[item.bookingId] = item;
+        }
+      }
+      setDisputesByBookingId(nextMap);
+    } catch {
+      // Silencioso: no bloquea la vista de viajes
+    }
+  };
+
+  useEffect(() => {
+    void loadMyDisputes();
+  }, [trips.length]);
+
+  const openDisputeModalForBooking = (bookingId: string) => {
+    setSelectedDisputeBookingId(bookingId);
+    setIsDisputeModalOpen(true);
+  };
+
+  const handleOpenPassengerContact = async (
+    bookingId: string,
+    driverName: string,
+    destination: string
+  ) => {
+    setContactTarget({
+      name: driverName,
+      destination,
+      isLoading: true,
+      errorMessage: null,
+    });
+    setIsContactModalOpen(true);
+
+    try {
+      const res = await bookingService.getContactLink(bookingId);
+      setContactTarget({
+        name: res.driverName || driverName,
+        phone: res.driverPhone || '',
+        whatsappUrl: res.whatsappUrl || '',
+        bookingPin: res.pin || '',
+        destination,
+        isLoading: false,
+        errorMessage: null,
+      });
+    } catch (err: unknown) {
+      const msg =
+        err instanceof ApiClientError
+          ? getErrorMessage(err.code, err.message)
+          : 'No pudimos obtener el enlace de contacto del conductor.';
+      setContactTarget({
+        name: driverName,
+        destination,
+        isLoading: false,
+        errorMessage: msg,
+      });
+      setToast({ message: msg, type: 'error' });
+    }
+  };
+
+  const handleSubmitReview = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!reviewTargetBooking || isSubmittingReview) return;
+    setIsSubmittingReview(true);
+    try {
+      await disputeService.createReview({
+        bookingId: reviewTargetBooking.id,
+        rating: reviewRating,
+        comment: reviewComment,
+      });
+      setReviewedBookingIds((prev) => ({ ...prev, [reviewTargetBooking.id]: true }));
+      setReviewTargetBooking(null);
+      setReviewComment('');
+      setReviewRating(5);
+      await refreshTrips().catch(() => {});
+      const successMsg = '¡Gracias por calificar tu viaje!';
+      setToast({ message: successMsg, type: 'success' });
+      showGlobalToast(successMsg, 'success');
+    } catch (err: unknown) {
+      const code = err instanceof ApiClientError ? err.code : '';
+      if (code === 'DUPLICATE_REVIEW') {
+        setReviewedBookingIds((prev) => ({ ...prev, [reviewTargetBooking.id]: true }));
+        setReviewTargetBooking(null);
+      }
+      const msg =
+        err instanceof ApiClientError
+          ? getErrorMessage(err.code, err.message)
+          : 'No se pudo enviar tu calificación.';
+      setToast({ message: msg, type: 'error' });
+      showGlobalToast(msg, 'error');
+    } finally {
+      setIsSubmittingReview(false);
+    }
+  };
+
   // Acciones de Conductor sobre el viaje publicado
   const handleStartTrip = async () => {
     if (isUpdatingStatus || !managedTrip) return;
@@ -179,6 +348,7 @@ export const MyTripsScreen: React.FC<MyTripsScreenProps> = ({
     try {
       await tripService.updateTripStatus(managedTrip.id, 'IN_PROGRESS');
       setManagedTrip((prev) => (prev ? { ...prev, status: 'IN_PROGRESS' } : prev));
+      await refreshTrips().catch(() => {});
       setToast({
         message: '¡Viaje iniciado con éxito! Conduce con precaución.',
         type: 'success',
@@ -193,11 +363,33 @@ export const MyTripsScreen: React.FC<MyTripsScreenProps> = ({
         onRequireAuth?.(msg);
         return;
       }
-      setManagedTrip((prev) => (prev ? { ...prev, status: 'IN_PROGRESS' } : prev));
+      const msg =
+        err instanceof ApiClientError
+          ? getErrorMessage(err.code, err.message)
+          : 'No pudimos iniciar el viaje.';
+      setToast({ message: msg, type: 'error' });
+    } finally {
+      setIsUpdatingStatus(false);
+    }
+  };
+
+  const handleCompleteTrip = async () => {
+    if (isUpdatingStatus || !managedTrip) return;
+    setIsUpdatingStatus(true);
+    try {
+      await tripService.updateTripStatus(managedTrip.id, 'COMPLETED');
+      setManagedTrip((prev) => (prev ? { ...prev, status: 'COMPLETED' } : prev));
+      await refreshTrips().catch(() => {});
       setToast({
-        message: '¡Viaje iniciado con éxito! Estado actualizado.',
+        message: '¡Viaje finalizado! Ya podés revisar tus movimientos.',
         type: 'success',
       });
+    } catch (err: unknown) {
+      const msg =
+        err instanceof ApiClientError
+          ? getErrorMessage(err.code, err.message)
+          : 'No pudimos finalizar el viaje.';
+      setToast({ message: msg, type: 'error' });
     } finally {
       setIsUpdatingStatus(false);
     }
@@ -207,22 +399,37 @@ export const MyTripsScreen: React.FC<MyTripsScreenProps> = ({
     const targetId = tripToCancel?.id || managedTrip?.id;
     if (!targetId) return;
 
+    const cancellingAsDriver = tripToCancel ? Boolean(tripToCancel.isDriver) : Boolean(managedTrip);
+
     setIsUpdatingStatus(true);
     try {
-      if (cancelTrip) {
-        await cancelTrip(targetId);
+      let successMsg = cancellingAsDriver
+        ? 'El viaje ha sido cancelado con éxito.'
+        : 'Tu reserva ha sido cancelada con éxito.';
+
+      if (cancellingAsDriver) {
+        if (cancelTrip) {
+          await cancelTrip(targetId);
+        }
+        if (managedTrip?.id === targetId) {
+          setManagedTrip((prev) => (prev ? { ...prev, status: 'CANCELLED' } : prev));
+        }
+      } else {
+        const cancelRes = await bookingService.cancelBooking(targetId);
+        if (cancelRes?.refund?.passengerRefundAmount?.amount) {
+          const refundedArs = (cancelRes.refund.passengerRefundAmount.amount / 100).toLocaleString('es-AR');
+          successMsg = `Reserva cancelada. Reintegro procesado: $${refundedArs}.`;
+        }
+        await refreshTrips().catch(() => {});
       }
-      if (managedTrip?.id === targetId) {
-        setManagedTrip((prev) => (prev ? { ...prev, status: 'CANCELLED' } : prev));
-      }
+
       setIsCancelConfirmOpen(false);
       setTripToCancel(null);
-      const msg = 'El viaje ha sido cancelado con éxito.';
       setToast({
-        message: msg,
+        message: successMsg,
         type: 'success',
       });
-      showGlobalToast(msg, 'success');
+      showGlobalToast(successMsg, 'success');
     } catch (err: unknown) {
       if (
         err instanceof ApiClientError &&
@@ -238,7 +445,12 @@ export const MyTripsScreen: React.FC<MyTripsScreenProps> = ({
       }
       setIsCancelConfirmOpen(false);
       setTripToCancel(null);
-      const msg = 'No se pudo cancelar el viaje. Inténtalo nuevamente.';
+      const msg =
+        err instanceof ApiClientError
+          ? getErrorMessage(err.code, err.message)
+          : cancellingAsDriver
+            ? 'No se pudo cancelar el viaje. Inténtalo nuevamente.'
+            : 'No se pudo cancelar la reserva. Inténtalo nuevamente.';
       setToast({
         message: msg,
         type: 'error',
@@ -284,7 +496,7 @@ export const MyTripsScreen: React.FC<MyTripsScreenProps> = ({
   // =========================================================================
   if (isManagingView && managedTrip) {
     return (
-      <div className="min-h-screen flex items-center justify-center p-0 md:p-6 bg-slate-900 font-sans antialiased select-none">
+      <div className="min-h-screen w-full flex flex-col bg-[#F7F9FA] text-[#1A1A1A] font-sans">
         {toast && (
           <Toast
             id="manage-trip-toast"
@@ -343,7 +555,11 @@ export const MyTripsScreen: React.FC<MyTripsScreenProps> = ({
             }}
             driverName={contactTarget.name}
             driverPhoneNumber={contactTarget.phone}
+            whatsappUrl={contactTarget.whatsappUrl}
+            bookingPin={contactTarget.bookingPin}
             destinationCity={contactTarget.destination}
+            isLoading={contactTarget.isLoading}
+            errorMessage={contactTarget.errorMessage}
           />
         )}
 
@@ -392,7 +608,7 @@ export const MyTripsScreen: React.FC<MyTripsScreenProps> = ({
 
           {/* Scrollable Content */}
           <div
-            className="flex-1 overflow-y-auto px-4 pt-2 pb-4 flex flex-col justify-between"
+            className="flex-1 overflow-y-auto px-4 pt-2 pb-24 flex flex-col justify-between"
             style={{ scrollbarWidth: 'none', msOverflowStyle: 'none' }}
           >
             <div className="flex flex-col space-y-5">
@@ -517,11 +733,30 @@ export const MyTripsScreen: React.FC<MyTripsScreenProps> = ({
             </div>
 
             {/* Action Buttons */}
-            <section className="mt-6 flex flex-col w-full">
+            <section className="mt-6 flex flex-col w-full space-y-2.5">
               {managedTrip.status === 'IN_PROGRESS' ? (
-                <div className="w-full bg-[#E6F7F5] text-[#00A896] border border-[#00A896]/30 font-bold py-3.5 rounded-xl text-center text-[15px] flex items-center justify-center gap-2">
-                  <span className="w-2.5 h-2.5 rounded-full bg-[#00A896] animate-pulse" />
-                  Viaje en curso
+                <>
+                  <div className="w-full bg-[#E6F7F5] text-[#00A896] border border-[#00A896]/30 font-bold py-3 rounded-xl text-center text-[14px] flex items-center justify-center gap-2">
+                    <span className="w-2.5 h-2.5 rounded-full bg-[#00A896] animate-pulse" />
+                    Viaje en curso
+                  </div>
+                  <button
+                    id="manage-trip-complete-btn"
+                    type="button"
+                    disabled={isUpdatingStatus}
+                    onClick={() => void handleCompleteTrip()}
+                    className="w-full bg-[#00A896] hover:bg-[#008375] active:scale-[0.99] transition text-white font-semibold py-3.5 rounded-xl text-center shadow-sm text-[15px] cursor-pointer disabled:opacity-60 flex items-center justify-center gap-2"
+                  >
+                    {isUpdatingStatus ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      'Finalizar Viaje'
+                    )}
+                  </button>
+                </>
+              ) : managedTrip.status === 'COMPLETED' ? (
+                <div className="w-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-bold py-3.5 rounded-xl text-center text-[15px]">
+                  Viaje Finalizado
                 </div>
               ) : managedTrip.status === 'CANCELLED' ? (
                 <div className="w-full bg-red-50 text-red-600 border border-red-200 font-bold py-3.5 rounded-xl text-center text-[15px]">
@@ -559,58 +794,6 @@ export const MyTripsScreen: React.FC<MyTripsScreenProps> = ({
               )}
             </section>
           </div>
-
-          {/* Bottom Nav */}
-          <nav className="bg-white border-t border-[#E5E9EB] pt-2.5 px-6 shrink-0 safe-area-bottom">
-            <div className="flex justify-between items-center max-w-sm mx-auto">
-              <button
-                type="button"
-                onClick={onNavigateToSearch}
-                className="flex flex-col items-center group py-1 text-[#6B7280] cursor-pointer"
-              >
-                <svg className="w-6 h-6 stroke-current" fill="none" strokeWidth="2" viewBox="0 0 24 24">
-                  <circle cx="11" cy="11" r="8" />
-                  <line x1="21" x2="16.65" y1="21" y2="16.65" />
-                </svg>
-                <span className="text-[10px] font-medium mt-1">Buscar</span>
-              </button>
-
-              <button
-                type="button"
-                className="flex flex-col items-center group py-1 text-[#00A896] cursor-default"
-              >
-                <svg className="w-6 h-6 stroke-current fill-[#00A896]/10" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24">
-                  <path d="M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4" strokeLinecap="round" strokeLinejoin="round" />
-                </svg>
-                <span className="text-[10px] font-semibold mt-1">Mis Viajes</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={onNavigateToPublish}
-                className="flex flex-col items-center group py-1 text-[#6B7280] cursor-pointer"
-              >
-                <svg className="w-6 h-6 stroke-current" fill="none" strokeWidth="2" viewBox="0 0 24 24">
-                  <circle cx="12" cy="12" r="9" />
-                  <line x1="12" x2="12" y1="8" y2="16" />
-                  <line x1="8" x2="16" y1="12" y2="12" />
-                </svg>
-                <span className="text-[10px] font-medium mt-1">Publicar</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={onNavigateToProfile}
-                className="flex flex-col items-center group py-1 text-[#6B7280] cursor-pointer"
-              >
-                <svg className="w-6 h-6 stroke-current" fill="none" strokeWidth="2" viewBox="0 0 24 24">
-                  <path d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z" strokeLinecap="round" strokeLinejoin="round" />
-                </svg>
-                <span className="text-[10px] font-medium mt-1">Perfil</span>
-              </button>
-            </div>
-            <div className="w-32 h-1 bg-[#1A1A1A]/20 rounded-full mx-auto mt-3 mb-1" />
-          </nav>
         </main>
       </div>
     );
@@ -620,7 +803,7 @@ export const MyTripsScreen: React.FC<MyTripsScreenProps> = ({
   // VISTA PRINCIPAL: MIS VIAJES (STITCH EXACT RESTRUCTURE)
   // =========================================================================
   return (
-    <div className="min-h-screen flex items-center justify-center p-0 md:p-6 bg-slate-900 font-sans antialiased select-none">
+    <div className="min-h-screen w-full flex flex-col bg-[#F7F9FA] text-[#1A1A1A] font-sans">
       {toast && (
         <Toast
           id="my-trips-toast"
@@ -640,6 +823,8 @@ export const MyTripsScreen: React.FC<MyTripsScreenProps> = ({
             setSelectedDisputeBookingId(null);
           }}
           onSuccess={() => {
+            void loadMyDisputes();
+            void refreshTrips().catch(() => {});
             setToast({
               message: 'Disputa registrada para revisión de soporte.',
               type: 'success',
@@ -647,6 +832,97 @@ export const MyTripsScreen: React.FC<MyTripsScreenProps> = ({
           }}
           showToast={(msg, type) => setToast({ message: msg, type })}
         />
+      )}
+
+      {/* Modal de Calificación Post-Viaje */}
+      {reviewTargetBooking && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-xs p-4">
+          <div className="bg-white rounded-2xl max-w-sm w-full p-5 shadow-2xl border border-gray-100 space-y-4">
+            <div className="flex items-center justify-between border-b border-gray-100 pb-3">
+              <div>
+                <h3 className="text-base font-bold text-[#1A1A1A]">Calificar viaje</h3>
+                <p className="text-xs text-[#6B7280] mt-0.5">
+                  {reviewTargetBooking.driverName} • {reviewTargetBooking.destination}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setReviewTargetBooking(null)}
+                className="w-8 h-8 rounded-full text-gray-400 hover:bg-gray-100 flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={(e) => void handleSubmitReview(e)} className="space-y-4">
+              <div>
+                <span className="block text-xs font-semibold text-gray-700 mb-2">
+                  Tu puntuación
+                </span>
+                <div className="flex items-center justify-center gap-2 py-1">
+                  {[1, 2, 3, 4, 5].map((starValue) => (
+                    <button
+                      key={starValue}
+                      type="button"
+                      onClick={() => setReviewRating(starValue)}
+                      aria-label={`${starValue} estrellas`}
+                      className="p-1 cursor-pointer transition-transform hover:scale-110"
+                    >
+                      <Star
+                        className={`w-7 h-7 ${
+                          starValue <= reviewRating
+                            ? 'fill-amber-400 text-amber-400'
+                            : 'text-gray-300'
+                        }`}
+                      />
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="review-comment-input"
+                  className="block text-xs font-semibold text-gray-700 mb-1"
+                >
+                  Comentario (opcional)
+                </label>
+                <textarea
+                  id="review-comment-input"
+                  rows={3}
+                  value={reviewComment}
+                  onChange={(e) => setReviewComment(e.target.value)}
+                  placeholder="¿Cómo fue la puntualidad, el vehículo y la experiencia?"
+                  className="w-full px-3 py-2 text-sm border border-gray-200 rounded-xl focus:outline-none focus:border-[#00A896] resize-none"
+                />
+              </div>
+
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => setReviewTargetBooking(null)}
+                  className="w-1/2 py-2.5 text-xs font-semibold text-gray-600 bg-gray-100 hover:bg-gray-200 rounded-xl cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSubmittingReview}
+                  className="w-1/2 py-2.5 text-xs font-semibold text-white bg-[#00A896] hover:bg-[#028090] rounded-xl cursor-pointer flex items-center justify-center gap-1.5 disabled:opacity-60"
+                >
+                  {isSubmittingReview ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span>Enviando...</span>
+                    </>
+                  ) : (
+                    'Enviar reseña'
+                  )}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
       )}
 
       {/* Modal de Contacto Compartido */}
@@ -659,7 +935,11 @@ export const MyTripsScreen: React.FC<MyTripsScreenProps> = ({
           }}
           driverName={contactTarget.name}
           driverPhoneNumber={contactTarget.phone}
+          whatsappUrl={contactTarget.whatsappUrl}
+          bookingPin={contactTarget.bookingPin}
           destinationCity={contactTarget.destination}
+          isLoading={contactTarget.isLoading}
+          errorMessage={contactTarget.errorMessage}
         />
       )}
 
@@ -711,16 +991,16 @@ export const MyTripsScreen: React.FC<MyTripsScreenProps> = ({
       )}
 
       {/* Main App Container */}
-      <div className="relative w-full flex-1 flex flex-col max-w-2xl mx-auto bg-[#F7F9FA] text-[#1A1A1A]">
+      <div className="relative w-full flex-1 flex flex-col max-w-2xl mx-auto bg-[#F7F9FA] text-[#1A1A1A] select-none">
         {/* Header (Centered Title, No Back Arrow) */}
-        <header className="pt-5 pb-3 px-4 sm:px-6 text-center shrink-0 border-b border-gray-200">
+        <header className="pt-5 pb-3 px-6 text-center shrink-0">
           <h1 className="text-[20px] font-bold text-[#1A1A1A] tracking-tight">
             Mis Viajes
           </h1>
         </header>
 
         {/* Segmented Control (Tabs) */}
-        <div className="px-6 shrink-0 border-b border-[#E5E9EB] bg-[#F7F9FA]">
+        <div className="px-5 shrink-0 border-b border-[#E5E9EB] bg-[#F7F9FA]">
           <div className="flex">
             {/* Tab: Como Pasajero */}
             <button
@@ -753,7 +1033,7 @@ export const MyTripsScreen: React.FC<MyTripsScreenProps> = ({
               <span
                 className={`text-[15px] ${
                   activeTab === 'driver'
-                    ? 'font-bold text-[#00A896]'
+                    ? 'font-semibold text-[#00A896]'
                     : 'font-medium text-[#6B7280] hover:text-[#1A1A1A]'
                 }`}
               >
@@ -768,7 +1048,7 @@ export const MyTripsScreen: React.FC<MyTripsScreenProps> = ({
 
         {/* Main Scrollable Content Area */}
         <main
-          className="flex-1 overflow-y-auto px-5 py-5 space-y-6"
+          className="flex-1 overflow-y-auto px-5 pt-5 pb-24 space-y-6"
           style={{ scrollbarWidth: 'none', msOverflowStyle: 'none' }}
         >
           {isLoading ? (
@@ -849,18 +1129,18 @@ export const MyTripsScreen: React.FC<MyTripsScreenProps> = ({
                       {upcomingPassengerTrips.map((trip) => {
                         const drv = getDriverInfo(trip.driver);
                         const initials = getInitials(drv.name);
+                        const existingDispute = disputesByBookingId[trip.id];
                         return (
                           <article
                             key={trip.id}
                             id={`passenger-trip-${trip.id}`}
-                            onClick={() => {
-                              setContactTarget({
-                                name: drv.name,
-                                phone: drv.phone,
-                                destination: trip.destination,
-                              });
-                              setIsContactModalOpen(true);
-                            }}
+                            onClick={() =>
+                              void handleOpenPassengerContact(
+                                trip.id,
+                                drv.name,
+                                trip.destination
+                              )
+                            }
                             className="bg-white rounded-[16px] p-4 shadow-[0px_2px_8px_rgba(0,0,0,0.04)] border border-[#E5E9EB]/60 hover:border-[#00A896]/30 transition-all cursor-pointer"
                           >
                             {/* Card Header / Status & Date */}
@@ -873,7 +1153,11 @@ export const MyTripsScreen: React.FC<MyTripsScreenProps> = ({
                               </div>
                               <span className="inline-flex items-center px-2.5 py-1 rounded-full text-[11px] font-semibold bg-[#E6F7F5] text-[#00A896] border border-[#00A896]/20">
                                 <span className="w-1.5 h-1.5 rounded-full bg-[#00A896] mr-1.5" />
-                                {trip.status === 'IN_PROGRESS' ? 'En curso' : 'Confirmado'}
+                                {trip.status === 'IN_PROGRESS'
+                                  ? 'En curso'
+                                  : trip.status === 'PENDING_PAYMENT'
+                                    ? 'Pago pendiente'
+                                    : 'Confirmado'}
                               </span>
                             </div>
 
@@ -943,23 +1227,46 @@ export const MyTripsScreen: React.FC<MyTripsScreenProps> = ({
                             </div>
 
                             {/* Action row for passenger upcoming trip */}
-                            <div className="mt-3 pt-2.5 border-t border-[#F0F3F5] flex items-center justify-between gap-2">
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setContactTarget({
-                                    name: drv.name,
-                                    phone: drv.phone,
-                                    destination: trip.destination,
-                                  });
-                                  setIsContactModalOpen(true);
-                                }}
-                                className="px-3 py-1.5 bg-[#E6F7F5] hover:bg-[#00A896] text-[#00A896] hover:text-white rounded-xl text-xs font-semibold transition cursor-pointer flex items-center gap-1.5"
-                              >
-                                <MessageSquare className="w-3.5 h-3.5" />
-                                <span>Contactar conductor</span>
-                              </button>
+                            <div className="mt-3 pt-2.5 border-t border-[#F0F3F5] flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void handleOpenPassengerContact(
+                                      trip.id,
+                                      drv.name,
+                                      trip.destination
+                                    );
+                                  }}
+                                  className="px-3 py-1.5 bg-[#E6F7F5] hover:bg-[#00A896] text-[#00A896] hover:text-white rounded-xl text-xs font-semibold transition cursor-pointer flex items-center gap-1.5"
+                                >
+                                  <MessageSquare className="w-3.5 h-3.5" />
+                                  <span>Contactar conductor</span>
+                                </button>
+
+                                {existingDispute ? (
+                                  <span className="px-2.5 py-1 bg-amber-50 border border-amber-200 text-amber-800 rounded-xl text-[11px] font-semibold inline-flex items-center gap-1">
+                                    <ShieldAlert className="w-3.5 h-3.5" />
+                                    {DISPUTE_STATUS_LABELS[existingDispute.status]}
+                                  </span>
+                                ) : (
+                                  trip.status !== 'PENDING_PAYMENT' && (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        openDisputeModalForBooking(trip.id);
+                                      }}
+                                      className="px-3 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-800 rounded-xl text-xs font-semibold transition cursor-pointer flex items-center gap-1"
+                                    >
+                                      <ShieldAlert className="w-3.5 h-3.5" />
+                                      <span>Abrir disputa</span>
+                                    </button>
+                                  )
+                                )}
+                              </div>
+
                               <button
                                 type="button"
                                 onClick={(e) => {
@@ -997,11 +1304,18 @@ export const MyTripsScreen: React.FC<MyTripsScreenProps> = ({
                       {historyPassengerTrips.map((trip) => {
                         const drv = getDriverInfo(trip.driver);
                         const initials = getInitials(drv.name);
+                        const existingDispute = disputesByBookingId[trip.id];
+                        const isCompletedBooking = trip.status === 'COMPLETED';
+                        const isAlreadyReviewed = Boolean(reviewedBookingIds[trip.id]);
                         return (
                           <article
                             key={trip.id}
                             id={`passenger-history-${trip.id}`}
-                            onClick={() => setSelectedDisputeBookingId(trip.id)}
+                            onClick={() => {
+                              if (isCompletedBooking && !existingDispute) {
+                                openDisputeModalForBooking(trip.id);
+                              }
+                            }}
                             className="bg-white rounded-[16px] p-4 shadow-[0px_2px_8px_rgba(0,0,0,0.04)] border border-[#E5E9EB]/60 hover:border-[#6B7280]/30 transition-all opacity-95 cursor-pointer"
                           >
                             <div className="flex items-center justify-between pb-3 border-b border-[#F0F3F5]">
@@ -1013,12 +1327,24 @@ export const MyTripsScreen: React.FC<MyTripsScreenProps> = ({
                               </div>
                               <span
                                 className={`inline-flex items-center px-2.5 py-1 rounded-full text-[11px] font-semibold ${
-                                  trip.status === 'CANCELLED'
+                                  trip.status === 'CANCELLED' ||
+                                  trip.status === 'CANCELLED_BY_PASSENGER' ||
+                                  trip.status === 'CANCELLED_BY_DRIVER' ||
+                                  trip.status === 'EXPIRED' ||
+                                  trip.status === 'REJECTED'
                                     ? 'bg-rose-50 text-rose-600 border border-rose-200'
                                     : 'bg-[#F3F4F6] text-[#4B5563] border border-[#E5E7EB]'
                                 }`}
                               >
-                                {trip.status === 'CANCELLED' ? 'Cancelado' : 'Finalizado'}
+                                {trip.status === 'EXPIRED'
+                                  ? 'Expirado'
+                                  : trip.status === 'REJECTED'
+                                    ? 'Rechazado'
+                                    : trip.status === 'CANCELLED' ||
+                                        trip.status === 'CANCELLED_BY_PASSENGER' ||
+                                        trip.status === 'CANCELLED_BY_DRIVER'
+                                      ? 'Cancelado'
+                                      : 'Finalizado'}
                               </span>
                             </div>
 
@@ -1084,6 +1410,72 @@ export const MyTripsScreen: React.FC<MyTripsScreenProps> = ({
                                 </span>
                               </div>
                             </div>
+
+                            {isCompletedBooking && (
+                              <div className="mt-3 pt-2.5 border-t border-[#F0F3F5] flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  {isAlreadyReviewed ? (
+                                    <span className="px-2.5 py-1 bg-[#E6F7F5] text-[#00A896] rounded-xl text-[11px] font-semibold inline-flex items-center gap-1">
+                                      <Check className="w-3.5 h-3.5" />
+                                      Calificado
+                                    </span>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setReviewRating(5);
+                                        setReviewComment('');
+                                        setReviewTargetBooking({
+                                          id: trip.id,
+                                          driverName: drv.name,
+                                          destination: trip.destination,
+                                        });
+                                      }}
+                                      className="px-3 py-1.5 bg-[#E6F7F5] hover:bg-[#00A896] text-[#00A896] hover:text-white rounded-xl text-xs font-semibold transition cursor-pointer flex items-center gap-1.5"
+                                    >
+                                      <Star className="w-3.5 h-3.5" />
+                                      <span>Calificar viaje</span>
+                                    </button>
+                                  )}
+
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void handleOpenPassengerContact(
+                                        trip.id,
+                                        drv.name,
+                                        trip.destination
+                                      );
+                                    }}
+                                    className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-semibold transition cursor-pointer flex items-center gap-1.5"
+                                  >
+                                    <MessageSquare className="w-3.5 h-3.5" />
+                                    <span>Contactar</span>
+                                  </button>
+                                </div>
+
+                                {existingDispute ? (
+                                  <span className="px-2.5 py-1 bg-amber-50 border border-amber-200 text-amber-800 rounded-xl text-[11px] font-semibold inline-flex items-center gap-1">
+                                    <ShieldAlert className="w-3.5 h-3.5" />
+                                    {DISPUTE_STATUS_LABELS[existingDispute.status]}
+                                  </span>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      openDisputeModalForBooking(trip.id);
+                                    }}
+                                    className="px-3 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-800 rounded-xl text-xs font-semibold transition cursor-pointer flex items-center gap-1"
+                                  >
+                                    <ShieldAlert className="w-3.5 h-3.5" />
+                                    <span>Abrir disputa</span>
+                                  </button>
+                                )}
+                              </div>
+                            )}
                           </article>
                         );
                       })}
@@ -1358,65 +1750,6 @@ export const MyTripsScreen: React.FC<MyTripsScreenProps> = ({
             </>
           )}
         </main>
-
-        {/* Bottom Navigation Bar (Fixed with 4 items, Tab 2 "Mis Viajes" Active) */}
-        <nav className="bg-white border-t border-[#E5E9EB] pt-2.5 px-6 shrink-0 safe-area-bottom">
-          <div className="flex justify-between items-center max-w-sm mx-auto">
-            {/* Buscar (Inactive) */}
-            <button
-              id="nav-search-btn"
-              type="button"
-              onClick={onNavigateToSearch}
-              className="flex flex-col items-center group py-1 text-[#6B7280] cursor-pointer"
-            >
-              <svg className="w-6 h-6 stroke-current" fill="none" strokeWidth="2" viewBox="0 0 24 24">
-                <circle cx="11" cy="11" r="8" />
-                <line x1="21" x2="16.65" y1="21" y2="16.65" />
-              </svg>
-              <span className="text-[10px] font-medium mt-1">Buscar</span>
-            </button>
-
-            {/* Mis Viajes (Active) */}
-            <button
-              id="nav-trips-active-btn"
-              type="button"
-              className="flex flex-col items-center group py-1 text-[#00A896] cursor-default"
-            >
-              <svg className="w-6 h-6 stroke-current fill-[#00A896]/10" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24">
-                <path d="M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4" strokeLinecap="round" strokeLinejoin="round" />
-              </svg>
-              <span className="text-[10px] font-semibold mt-1">Mis Viajes</span>
-            </button>
-
-            {/* Publicar (Inactive) */}
-            <button
-              id="nav-publish-btn"
-              type="button"
-              onClick={onNavigateToPublish}
-              className="flex flex-col items-center group py-1 text-[#6B7280] cursor-pointer"
-            >
-              <svg className="w-6 h-6 stroke-current" fill="none" strokeWidth="2" viewBox="0 0 24 24">
-                <circle cx="12" cy="12" r="9" />
-                <line x1="12" x2="12" y1="8" y2="16" />
-                <line x1="8" x2="16" y1="12" y2="12" />
-              </svg>
-              <span className="text-[10px] font-medium mt-1">Publicar</span>
-            </button>
-
-            {/* Perfil (Inactive) */}
-            <button
-              id="nav-profile-btn"
-              type="button"
-              onClick={onNavigateToProfile}
-              className="flex flex-col items-center group py-1 text-[#6B7280] cursor-pointer"
-            >
-              <svg className="w-6 h-6 stroke-current" fill="none" strokeWidth="2" viewBox="0 0 24 24">
-                <path d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z" strokeLinecap="round" strokeLinejoin="round" />
-              </svg>
-              <span className="text-[10px] font-medium mt-1">Perfil</span>
-            </button>
-          </div>
-        </nav>
       </div>
     </div>
   );

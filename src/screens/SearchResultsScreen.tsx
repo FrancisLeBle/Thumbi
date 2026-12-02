@@ -6,15 +6,18 @@ import {
   Star,
   Loader2,
   Search,
-  Car,
-  PlusCircle,
-  User,
   X,
 } from 'lucide-react';
 import { tripService } from '../services/tripService';
 import { ApiClientError, hasValidAuthToken } from '../services/apiClient';
 import { UserContext } from '../context/UserContext';
 import { getErrorMessage } from '../utils/errorHelpers';
+import {
+  formatArrivalHour,
+  formatIsoHour,
+  formatRelativeTripDate,
+  getTodayLocalDate,
+} from '../utils/dateHelpers';
 import { Toast } from '../components/Toast';
 import { LocationAutocomplete } from '../components/LocationAutocomplete';
 import {
@@ -51,14 +54,11 @@ export const SearchResultsScreen: React.FC<SearchResultsScreenProps> = ({
   initialOriginLng,
   initialDestinationLat,
   initialDestinationLng,
-  initialDate = '2026-09-17',
+  initialDate = getTodayLocalDate(),
   initialSeats = 1,
   onBackToHome,
   onNavigateToHome,
   onSelectTripToBook,
-  onNavigateToPublish,
-  onNavigateToTrips,
-  onNavigateToProfile,
   onRequireAuth,
 }) => {
   const userCtx = useContext(UserContext);
@@ -291,26 +291,10 @@ export const SearchResultsScreen: React.FC<SearchResultsScreenProps> = ({
     setIsEditModalOpen(false);
   };
 
-  const formatHour = (isoStr: string) => {
-    try {
-      const d = new Date(isoStr);
-      if (isNaN(d.getTime())) return '18:30';
-      return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
-    } catch {
-      return '18:30';
-    }
-  };
+  const formatHour = (isoStr: string) => formatIsoHour(isoStr);
 
-  const calculateArrivalHour = (isoStr: string, durationMinutes: number) => {
-    try {
-      const d = new Date(isoStr);
-      if (isNaN(d.getTime())) return '19:15';
-      const arrival = new Date(d.getTime() + durationMinutes * 60 * 1000);
-      return arrival.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
-    } catch {
-      return '19:15';
-    }
-  };
+  const calculateArrivalHour = (isoStr: string, durationMinutes: number) =>
+    formatArrivalHour(isoStr, durationMinutes);
 
   const getDriverInitials = (name: string) => {
     const parts = name.trim().split(' ');
@@ -356,7 +340,7 @@ export const SearchResultsScreen: React.FC<SearchResultsScreenProps> = ({
                 {cleanRouteName(origin)} → {cleanRouteName(destination)}
               </h1>
               <p className="text-[13px] text-[#6B7280] font-normal mt-0.5">
-                {date === '2026-09-17' ? 'Hoy, 18:30 hs' : date} • {seats}{' '}
+                {formatRelativeTripDate(date)} • {seats}{' '}
                 {seats === 1 ? 'pasajero' : 'pasajeros'}
               </p>
             </div>
@@ -428,7 +412,7 @@ export const SearchResultsScreen: React.FC<SearchResultsScreenProps> = ({
 
         {/* BEGIN: Rides List (Scrollable Area) */}
         <main
-          className="flex-1 overflow-y-auto px-4 pb-4 space-y-3.5"
+          className="flex-1 overflow-y-auto px-4 pb-24 space-y-3.5"
           style={{ scrollbarWidth: 'none', msOverflowStyle: 'none' }}
           data-purpose="rides-list"
         >
@@ -528,6 +512,9 @@ export const SearchResultsScreen: React.FC<SearchResultsScreenProps> = ({
                       </span>
                       <span className="text-[13px] text-[#6B7280] font-normal">
                         {trip.durationMinutes || 45} min
+                        {typeof trip.totalDistanceKm === 'number' && trip.totalDistanceKm > 0
+                          ? ` • ${Math.round(trip.totalDistanceKm)} km`
+                          : ''}
                       </span>
                     </div>
                     <span className="text-[18px] font-bold text-[#00A896] tracking-tight">
@@ -585,8 +572,8 @@ export const SearchResultsScreen: React.FC<SearchResultsScreenProps> = ({
 
         {/* Modal / Sheet: Editar Búsqueda In-Situ */}
         {isEditModalOpen && (
-          <div className="absolute inset-0 bg-black/50 z-50 flex items-end justify-center animate-fadeIn">
-            <div className="w-full bg-white rounded-t-3xl p-5 shadow-2xl border-t border-gray-100">
+          <div className="fixed inset-0 bg-black/50 z-50 flex items-end sm:items-center justify-center animate-fadeIn">
+            <div className="w-full max-w-2xl bg-white rounded-t-3xl sm:rounded-3xl p-5 shadow-2xl border-t border-gray-100">
               <div className="flex items-center justify-between pb-3 border-b border-gray-100">
                 <h3 className="font-bold text-base text-[#1A1A1A]">Modificar búsqueda</h3>
                 <button
@@ -685,81 +672,6 @@ export const SearchResultsScreen: React.FC<SearchResultsScreenProps> = ({
             </div>
           </div>
         )}
-
-        {/* BEGIN: Bottom Navigation Bar */}
-        <footer
-          className="w-full bg-white shadow-[0px_-1px_0px_rgba(0,0,0,0.05)] pt-2 pb-5 px-4 shrink-0 flex flex-col z-20 border-t border-gray-100"
-          data-purpose="bottom-tab-bar"
-        >
-          <div className="grid grid-cols-4 items-center text-center">
-            {/* Tab 1: Buscar / Inicio */}
-            <button
-              id="results-nav-home-btn"
-              type="button"
-              onClick={handleBackToHome}
-              aria-current="page"
-              className="flex flex-col items-center justify-center group cursor-pointer focus:outline-none"
-            >
-              <Search className="w-5 h-5 text-[#00A896] stroke-[2.4]" />
-              <span className="text-[11px] font-semibold text-[#00A896] mt-1">Buscar</span>
-            </button>
-
-            {/* Tab 2: Mis Viajes */}
-            <button
-              type="button"
-              onClick={() => {
-                if (!hasActiveAuth) {
-                  onRequireAuth?.('Debes iniciar sesión para ver tus viajes.');
-                  return;
-                }
-                onNavigateToTrips();
-              }}
-              className="flex flex-col items-center justify-center group cursor-pointer focus:outline-none"
-            >
-              <Car className="w-5 h-5 text-gray-400 group-hover:text-gray-600 transition" />
-              <span className="text-[11px] font-medium text-gray-400 group-hover:text-gray-600 transition mt-1">
-                Mis Viajes
-              </span>
-            </button>
-
-            {/* Tab 3: Publicar */}
-            <button
-              type="button"
-              onClick={() => {
-                if (!hasActiveAuth) {
-                  onRequireAuth?.('Debes iniciar sesión antes de publicar un viaje.');
-                  return;
-                }
-                onNavigateToPublish();
-              }}
-              className="flex flex-col items-center justify-center group cursor-pointer focus:outline-none"
-            >
-              <PlusCircle className="w-5 h-5 text-gray-400 group-hover:text-gray-600 transition" />
-              <span className="text-[11px] font-medium text-gray-400 group-hover:text-gray-600 transition mt-1">
-                Publicar
-              </span>
-            </button>
-
-            {/* Tab 4: Perfil */}
-            <button
-              type="button"
-              onClick={() => {
-                if (!hasActiveAuth) {
-                  onRequireAuth?.('Debes iniciar sesión para ver tu perfil.');
-                  return;
-                }
-                onNavigateToProfile();
-              }}
-              className="flex flex-col items-center justify-center group cursor-pointer focus:outline-none"
-            >
-              <User className="w-5 h-5 text-gray-400 group-hover:text-gray-600 transition" />
-              <span className="text-[11px] font-medium text-gray-400 group-hover:text-gray-600 transition mt-1">
-                Perfil
-              </span>
-            </button>
-          </div>
-        </footer>
-        {/* END: Bottom Navigation Bar */}
       </div>
     </div>
   );

@@ -8,9 +8,6 @@ import {
   CreditCard,
   Info,
   Loader2,
-  PlusCircle,
-  Search,
-  User,
   Users,
 } from 'lucide-react';
 import { useTripContext } from '../context/TripContext';
@@ -18,8 +15,14 @@ import { useToast } from '../context/ToastContext';
 import { UserContext } from '../context/UserContext';
 import { ApiClientError, hasValidAuthToken } from '../services/apiClient';
 import { bookingService } from '../services/bookingService';
-import type { PlatformPricingConfig } from '../types';
+import type { KYCStatus, PlatformPricingConfig } from '../types';
 import { getErrorMessage } from '../utils/errorHelpers';
+import {
+  formatRelativeDateTimeFromIso,
+  getDefaultDepartureDateTime,
+  getTodayLocalDate,
+  toLocalDateString,
+} from '../utils/dateHelpers';
 import {
   calculateSuggestedTripPricing,
   estimateRoadDistanceKm,
@@ -40,8 +43,13 @@ export interface PublishTripScreenProps {
   onNavigateToHome?: () => void;
   onNavigateToProfile?: () => void;
   onNavigateToAddVehicle?: () => void;
+  onNavigateToIdentityVerification?: () => void;
   onRequireAuth?: (message?: string) => void;
+  kycStatus?: KYCStatus;
+  userPhone?: string;
+  hasUnapprovedVehicle?: boolean;
   userVehicle?: {
+    id?: string;
     model: string;
     plate: string;
     color?: string;
@@ -51,12 +59,15 @@ export interface PublishTripScreenProps {
 export const PublishTripScreen: React.FC<PublishTripScreenProps> = ({
   onBack,
   onTripCreated,
-  onNavigateToSearch,
   onNavigateToTrips,
   onNavigateToHome,
   onNavigateToProfile,
   onNavigateToAddVehicle,
+  onNavigateToIdentityVerification,
   onRequireAuth,
+  kycStatus: propKycStatus,
+  userPhone: propUserPhone,
+  hasUnapprovedVehicle = false,
   userVehicle,
 }) => {
   const { publishTrip, isLoading: isTripContextLoading } = useTripContext();
@@ -73,7 +84,7 @@ export const PublishTripScreen: React.FC<PublishTripScreenProps> = ({
   );
   const [originError, setOriginError] = useState<string | null>(null);
   const [destinationError, setDestinationError] = useState<string | null>(null);
-  const [dateTime, setDateTime] = useState<string>('2026-09-17T18:30');
+  const [dateTime, setDateTime] = useState<string>(() => getDefaultDepartureDateTime(18, 30));
   const [seats, setSeats] = useState<number>(3);
   const [pricingConfig, setPricingConfig] = useState<PlatformPricingConfig | null>(null);
   const [hasManuallyEditedPrice, setHasManuallyEditedPrice] = useState<boolean>(false);
@@ -140,17 +151,7 @@ export const PublishTripScreen: React.FC<PublishTripScreenProps> = ({
   } | null>(null);
 
   // Formato amigable de fecha y hora
-  const formatDisplayDate = (val: string) => {
-    try {
-      const d = new Date(val);
-      if (isNaN(d.getTime())) return 'Hoy, 18:30 hs';
-      const hours = String(d.getHours()).padStart(2, '0');
-      const mins = String(d.getMinutes()).padStart(2, '0');
-      return `Hoy, ${hours}:${mins} hs`;
-    } catch {
-      return 'Hoy, 18:30 hs';
-    }
-  };
+  const formatDisplayDate = (val: string) => formatRelativeDateTimeFromIso(val);
 
   // Extraer el nombre principal de la localidad (e.g. "Palermo, CABA" -> "Palermo")
   const getShortLocation = (loc: string, fallback: string) => {
@@ -159,13 +160,25 @@ export const PublishTripScreen: React.FC<PublishTripScreenProps> = ({
   };
 
   const isBusy = isLoading || isTripContextLoading;
+  const effectiveKycStatus = propKycStatus || userCtx?.user?.kycStatus || 'NOT_STARTED';
+  const effectivePhone = (propUserPhone ?? userCtx?.user?.phone ?? '').trim();
+  const isKycApproved = effectiveKycStatus === 'APPROVED';
+  const hasPhone = effectivePhone.length > 0;
   const hasRegisteredVehicle = Boolean(userVehicle && userVehicle.model && userVehicle.plate);
   const hasSameLocationError = isSameLocation(originLocation, destinationLocation);
+  const isOverCap = Boolean(pricingEstimate && pricePerSeat > pricingEstimate.maxCapPrice);
   const effectiveDestinationError =
     destinationError ||
     (hasSameLocationError ? 'El origen y el destino no pueden ser la misma ubicación.' : null);
   const canSubmitPublish = Boolean(
-    hasRegisteredVehicle && originLocation && destinationLocation && !hasSameLocationError && pricePerSeat > 0
+    isKycApproved &&
+      hasPhone &&
+      hasRegisteredVehicle &&
+      originLocation &&
+      destinationLocation &&
+      !hasSameLocationError &&
+      !isOverCap &&
+      pricePerSeat > 0
   );
 
   const handlePublish = async (e?: React.FormEvent) => {
@@ -180,8 +193,22 @@ export const PublishTripScreen: React.FC<PublishTripScreenProps> = ({
       return;
     }
 
+    if (!isKycApproved) {
+      const kycMsg = 'Debes aprobar tu verificación de identidad (KYC) antes de publicar un viaje.';
+      setToast({ message: kycMsg, type: 'error' });
+      showGlobalToast(kycMsg, 'error');
+      return;
+    }
+
+    if (!hasPhone) {
+      const phoneMsg = 'Debes tener un teléfono de contacto registrado antes de publicar.';
+      setToast({ message: phoneMsg, type: 'error' });
+      showGlobalToast(phoneMsg, 'error');
+      return;
+    }
+
     if (!userVehicle) {
-      const vehMsg = 'Debes registrar un vehículo antes de publicar un viaje.';
+      const vehMsg = 'Debes contar con un vehículo aprobado y activo antes de publicar un viaje.';
       setToast({ message: vehMsg, type: 'error' });
       showGlobalToast(vehMsg, 'error');
       return;
@@ -219,6 +246,13 @@ export const PublishTripScreen: React.FC<PublishTripScreenProps> = ({
       return;
     }
 
+    if (isOverCap && pricingEstimate) {
+      const capMsg = `El precio supera el tope máximo permitido ($${pricingEstimate.maxCapPrice.toLocaleString('es-AR')}) para este corredor.`;
+      setToast({ message: capMsg, type: 'error' });
+      showGlobalToast(capMsg, 'error');
+      return;
+    }
+
     setIsLoading(true);
 
     const tripData = {
@@ -230,12 +264,12 @@ export const PublishTripScreen: React.FC<PublishTripScreenProps> = ({
     };
 
     try {
-      let datePart = '2026-09-17';
+      let datePart = getTodayLocalDate();
       let timePart = '18:30';
       try {
         const d = new Date(dateTime);
         if (!isNaN(d.getTime())) {
-          datePart = d.toISOString().split('T')[0];
+          datePart = toLocalDateString(d);
           timePart = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
         }
       } catch {
@@ -244,8 +278,9 @@ export const PublishTripScreen: React.FC<PublishTripScreenProps> = ({
 
       const activeUser = userCtx?.user;
 
-      // Invocamos publishTrip de TripContext con rol 'driver' y coordenadas exactas
+      // Invocamos publishTrip de TripContext con rol 'driver', UUID real del vehículo y coordenadas exactas
       await publishTrip({
+        vehicleId: userVehicle.id,
         origin: originLocation.label,
         destination: destinationLocation.label,
         originLat: originLocation.lat,
@@ -258,7 +293,7 @@ export const PublishTripScreen: React.FC<PublishTripScreenProps> = ({
         totalSeats: tripData.seats,
         availableSeats: tripData.seats,
         role: 'driver',
-        status: 'SCHEDULED',
+        status: 'PUBLISHED',
         driver: {
           name: activeUser?.name || 'Conductor',
           vehicle: `${userVehicle.model} • ${userVehicle.plate}`,
@@ -292,7 +327,7 @@ export const PublishTripScreen: React.FC<PublishTripScreenProps> = ({
 
       if (
         err instanceof ApiClientError &&
-        (err.code === 'UNAUTHORIZED' || err.status === 401 || err.status === 403)
+        (err.code === 'UNAUTHORIZED' || err.status === 401)
       ) {
         onRequireAuth?.(message);
       }
@@ -322,42 +357,6 @@ export const PublishTripScreen: React.FC<PublishTripScreenProps> = ({
       onNavigateToHome();
     } else if (onBack) {
       onBack();
-    }
-  };
-
-  const handleNavigateSearch = () => {
-    if (!hasActiveAuth) {
-      onRequireAuth?.('Debes iniciar sesión antes de buscar viajes.');
-      return;
-    }
-    if (onNavigateToSearch) {
-      onNavigateToSearch();
-    } else if (onNavigateToHome) {
-      onNavigateToHome();
-    } else if (onBack) {
-      onBack();
-    }
-  };
-
-  const handleNavigateTrips = () => {
-    if (!hasActiveAuth) {
-      onRequireAuth?.('Debes iniciar sesión para ver tus viajes.');
-      return;
-    }
-    if (onNavigateToTrips) {
-      onNavigateToTrips();
-    } else if (onTripCreated) {
-      onTripCreated();
-    }
-  };
-
-  const handleNavigateProfile = () => {
-    if (!hasActiveAuth) {
-      onRequireAuth?.('Debes iniciar sesión para ver tu perfil.');
-      return;
-    }
-    if (onNavigateToProfile) {
-      onNavigateToProfile();
     }
   };
 
@@ -392,7 +391,7 @@ export const PublishTripScreen: React.FC<PublishTripScreenProps> = ({
             /* ======================================================= */
             /* BEGIN: VIEW ¡VIAJE PUBLICADO! (PublishCongratsReact.md) */
             /* ======================================================= */
-            <div className="flex-1 flex flex-col justify-between px-5 pt-3 pb-2 overflow-y-auto">
+            <div className="flex-1 flex flex-col justify-between px-5 pt-3 pb-24 overflow-y-auto">
               {/* BEGIN: SuccessFeedbackSection */}
               <section
                 className="flex flex-col items-center text-center mt-2"
@@ -521,7 +520,7 @@ export const PublishTripScreen: React.FC<PublishTripScreenProps> = ({
             /* ======================================================= */
             /* BEGIN: VIEW FORMULARIO DE ALTA (PublishReact.md)       */
             /* ======================================================= */
-            <>
+            <form onSubmit={handlePublish} className="flex-1 flex flex-col">
               {/* BEGIN: ScreenHeader */}
               <div
                 className="pt-5 pb-3 px-6 text-center shrink-0"
@@ -539,6 +538,47 @@ export const PublishTripScreen: React.FC<PublishTripScreenProps> = ({
                 style={{ scrollbarWidth: 'none', msOverflowStyle: 'none' }}
                 data-purpose="publish-trip-form"
               >
+                {/* Pre-requisitos de conductor */}
+                {!isKycApproved && (
+                  <section
+                    id="publish-kyc-blocker"
+                    className="bg-amber-50 border border-amber-200 rounded-2xl p-4 space-y-2"
+                  >
+                    <p className="text-[13.5px] font-bold text-amber-950">
+                      Identidad pendiente de aprobación
+                    </p>
+                    <p className="text-[12.5px] text-amber-900 leading-snug">
+                      {effectiveKycStatus === 'PENDING_MANUAL_REVIEW' ||
+                      effectiveKycStatus === 'PENDING_VERIFICATION'
+                        ? 'Tu verificación KYC está en revisión manual. Apenas se apruebe podrás publicar viajes.'
+                        : 'Completa y aprueba tu verificación de identidad (KYC) para habilitar la publicación de viajes.'}
+                    </p>
+                    {onNavigateToIdentityVerification && (
+                      <button
+                        type="button"
+                        onClick={onNavigateToIdentityVerification}
+                        className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-[#00A896] hover:bg-[#028090] text-white text-[12.5px] font-semibold cursor-pointer"
+                      >
+                        Ver verificación de identidad
+                      </button>
+                    )}
+                  </section>
+                )}
+
+                {isKycApproved && !hasPhone && (
+                  <section
+                    id="publish-phone-blocker"
+                    className="bg-amber-50 border border-amber-200 rounded-2xl p-4 space-y-1.5"
+                  >
+                    <p className="text-[13.5px] font-bold text-amber-950">
+                      Teléfono de contacto requerido
+                    </p>
+                    <p className="text-[12.5px] text-amber-900 leading-snug">
+                      Necesitas un número de teléfono registrado en tu cuenta para coordinar viajes con pasajeros confirmados.
+                    </p>
+                  </section>
+                )}
+
                 {/* BEGIN: MainRideDetailsCard */}
                 <section
                   className="bg-white rounded-2xl border border-[#EBF0F2] shadow-[0_2px_12px_rgba(0,0,0,0.035)] overflow-visible"
@@ -713,10 +753,13 @@ export const PublishTripScreen: React.FC<PublishTripScreenProps> = ({
                         </p>
                       )}
 
-                      {pricingEstimate && pricePerSeat > pricingEstimate.maxCapPrice && (
-                        <p className="mt-1 text-[11px] font-medium text-amber-700">
-                          Supera el tope sugerido de gastos compartidos ($
-                          {pricingEstimate.maxCapPrice.toLocaleString('es-AR')}). Toca el sugerido para ajustarlo.
+                      {pricingEstimate && isOverCap && (
+                        <p
+                          id="publish-cap-price-error"
+                          className="mt-1 text-[11px] font-semibold text-[#E63946]"
+                        >
+                          Supera el tope máximo permitido ($
+                          {pricingEstimate.maxCapPrice.toLocaleString('es-AR')}) para este corredor. Ajusta el valor o toca el sugerido para publicar.
                         </p>
                       )}
                     </div>
@@ -757,9 +800,13 @@ export const PublishTripScreen: React.FC<PublishTripScreenProps> = ({
                         <p className="text-[14.5px] font-bold text-[#1A1A1A] truncate tracking-tight">
                           {userVehicle.model} • {userVehicle.plate}
                         </p>
+                      ) : hasUnapprovedVehicle ? (
+                        <p className="text-[13px] font-semibold text-amber-800 leading-snug tracking-tight">
+                          Tu vehículo aún no está aprobado. Revisa su estado en Perfil.
+                        </p>
                       ) : (
                         <p className="text-[13.5px] font-semibold text-amber-800 truncate tracking-tight">
-                          Aún no registraste un vehículo. Toca para agregar uno.
+                          Aún no registraste un vehículo aprobado. Toca para agregar uno.
                         </p>
                       )}
                     </div>
@@ -773,7 +820,7 @@ export const PublishTripScreen: React.FC<PublishTripScreenProps> = ({
                 <div className="pt-1 px-1 flex items-start space-x-2 text-[#6B7280]">
                   <Info className="w-4 h-4 text-[#00A896] mt-0.5 shrink-0 stroke-2" />
                   <p className="text-[12px] leading-relaxed text-[#6B7280]">
-                    Los pasajeros podrán reservar automáticamente hasta completar tus lugares disponibles.
+                    Sin comisión al conductor (0%): recibís el 100% de tu aporte por asiento. Los pasajeros podrán reservar automáticamente hasta completar tus lugares disponibles.
                   </p>
                 </div>
               </main>
@@ -781,14 +828,13 @@ export const PublishTripScreen: React.FC<PublishTripScreenProps> = ({
 
               {/* BEGIN: PrimaryActionButtonContainer */}
               <div
-                className="px-5 pb-3 pt-2 bg-gradient-to-t from-[#F7F9FA] via-[#F7F9FA] to-transparent z-20 shrink-0"
+                className="px-5 pb-24 pt-2 bg-gradient-to-t from-[#F7F9FA] via-[#F7F9FA] to-transparent z-20 shrink-0"
                 data-purpose="primary-action-area"
               >
                 <button
                   id="publish-submit-trip-btn"
-                  type="button"
+                  type="submit"
                   disabled={isBusy || !canSubmitPublish}
-                  onClick={handlePublish}
                   className="w-full h-[52px] bg-[#00A896] hover:bg-[#009282] active:bg-[#007f71] text-white font-bold text-[16px] rounded-xl shadow-[0_4px_14px_rgba(0,168,150,0.35)] flex items-center justify-center transition-all duration-150 active:scale-[0.985] cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   {isBusy ? (
@@ -802,70 +848,10 @@ export const PublishTripScreen: React.FC<PublishTripScreenProps> = ({
                 </button>
               </div>
               {/* END: PrimaryActionButtonContainer */}
-            </>
+            </form>
           )}
         </div>
         {/* END: TopBarAndContent */}
-
-        {/* BEGIN: BottomNavigationBar */}
-        <footer
-          className="w-full bg-white border-t border-slate-100/90 shadow-[0_-2px_10px_rgba(0,0,0,0.03)] flex flex-col z-20 shrink-0"
-          data-purpose="tab-bar"
-        >
-          {/* Nav Tabs */}
-          <nav
-            aria-label="Navegación principal"
-            className="flex items-center justify-around pt-2 pb-1 px-3"
-          >
-            {/* Tab 1: Buscar */}
-            <button
-              id="publish-nav-search-btn"
-              type="button"
-              onClick={handleNavigateSearch}
-              className="flex flex-col items-center text-[#6B7280] hover:text-[#1A1A1A] transition-colors py-1 group cursor-pointer focus:outline-none"
-              data-purpose="nav-item"
-            >
-              <Search className="w-6 h-6 stroke-current stroke-2 fill-none" />
-              <span className="text-[11px] font-medium mt-1">Buscar</span>
-            </button>
-
-            {/* Tab 2: Mis Viajes */}
-            <button
-              id="publish-nav-trips-btn"
-              type="button"
-              onClick={handleNavigateTrips}
-              className="flex flex-col items-center text-[#6B7280] hover:text-[#1A1A1A] transition-colors py-1 group cursor-pointer focus:outline-none"
-              data-purpose="nav-item"
-            >
-              <Car className="w-6 h-6 stroke-current stroke-2 fill-none" />
-              <span className="text-[11px] font-medium mt-1">Mis Viajes</span>
-            </button>
-
-            {/* Tab 3: Publicar (Active) */}
-            <button
-              id="publish-nav-active-btn"
-              type="button"
-              className="flex flex-col items-center text-[#00A896] py-1 cursor-default focus:outline-none"
-              data-purpose="nav-item-active"
-            >
-              <PlusCircle className="w-6 h-6 stroke-current stroke-[2.2] fill-none" />
-              <span className="text-[11px] font-semibold mt-1">Publicar</span>
-            </button>
-
-            {/* Tab 4: Perfil */}
-            <button
-              id="publish-nav-profile-btn"
-              type="button"
-              onClick={handleNavigateProfile}
-              className="flex flex-col items-center text-[#6B7280] hover:text-[#1A1A1A] transition-colors py-1 group cursor-pointer focus:outline-none"
-              data-purpose="nav-item"
-            >
-              <User className="w-6 h-6 stroke-current stroke-2 fill-none" />
-              <span className="text-[11px] font-medium mt-1">Perfil</span>
-            </button>
-          </nav>
-        </footer>
-        {/* END: BottomNavigationBar */}
       </div>
     </div>
   );

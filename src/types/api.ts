@@ -1,14 +1,123 @@
 export type TripStatus =
-  | 'SCHEDULED'
+  | 'PUBLISHED'
+  | 'FULL'
   | 'IN_PROGRESS'
   | 'COMPLETED'
-  | 'CANCELLED';
+  | 'CANCELLED'
+  | 'EXPIRED';
 
-export type BookingStatus = 'PENDING' | 'CONFIRMED' | 'CANCELLED';
+export type BookingStatus =
+  | 'PENDING_PAYMENT'
+  | 'CONFIRMED'
+  | 'REJECTED'
+  | 'CANCELLED_BY_PASSENGER'
+  | 'CANCELLED_BY_DRIVER'
+  | 'EXPIRED'
+  | 'COMPLETED';
 
-export type EscrowStatus = 'HELD' | 'RELEASED' | 'REFUNDED';
+export type EscrowStatus =
+  | 'HELD'
+  | 'RELEASED'
+  | 'REFUNDED_FULL'
+  | 'REFUNDED_PARTIAL'
+  | 'DISPUTED';
 
-export type DisputeStatus = 'OPENED' | 'IN_REVIEW' | 'RESOLVED' | 'REJECTED';
+export type DisputeStatus =
+  | 'OPENED'
+  | 'IN_REVIEW'
+  | 'RESOLVED_PASSENGER_REFUND'
+  | 'RESOLVED_DRIVER_PAYOUT'
+  | 'REJECTED';
+
+export type DisputeReason =
+  | 'NO_SHOW'
+  | 'ROUTE_DEVIATION'
+  | 'RECKLESS_DRIVING'
+  | 'VEHICLE_MISMATCH'
+  | 'PASSENGER_MISCONDUCT'
+  | 'EXTRA_CHARGE_REQUESTED'
+  | 'OTHER';
+
+export type KYCDocumentType = 'DNI' | 'PASAPORTE' | 'CEDULA';
+
+export type KYCStatus =
+  | 'NOT_STARTED'
+  | 'PENDING_VERIFICATION'
+  | 'PENDING_MANUAL_REVIEW'
+  | 'APPROVED'
+  | 'REJECTED';
+
+export type VehicleStatus =
+  | 'PENDING_VERIFICATION'
+  | 'APPROVED'
+  | 'REJECTED';
+
+export interface KYCStatusResponse {
+  kycId?: string;
+  documentType?: KYCDocumentType | string;
+  documentNumber?: string;
+  status: KYCStatus;
+  retryCount?: number;
+  remainingRetries?: number;
+  canRetry?: boolean;
+  rejectionReason?: string;
+  reviewedAt?: string | null;
+  updatedAt?: string;
+}
+
+export interface KYCSubmissionPayload {
+  documentType: KYCDocumentType;
+  documentNumber: string;
+  frontImageBase64: string;
+  backImageBase64: string;
+  selfie3dBase64: string;
+}
+
+export interface KYCSubmissionResponse {
+  message: string;
+  status: KYCStatus;
+  kycId: string;
+  documentType: string;
+  documentNumber: string;
+  updatedAt: string;
+}
+
+export interface AdminKYCItem {
+  id: string;
+  userId: string;
+  documentType: string;
+  documentNumber: string;
+  frontImageRef?: string;
+  backImageRef?: string;
+  selfie3dRef?: string;
+  status: KYCStatus;
+  rejectionReason?: string;
+  reviewedBy?: string;
+  reviewedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AdminVehicleItem {
+  id: string;
+  userId: string;
+  brand: string;
+  model: string;
+  year: number;
+  plateNumber: string;
+  color: string;
+  seatCapacity: number;
+  driverLicenseUrl?: string;
+  vehicleCedulaUrl?: string;
+  insurancePolicyUrl?: string;
+  isActive: boolean;
+  status: VehicleStatus;
+  rejectionReason?: string;
+  reviewedBy?: string;
+  verifiedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
 
 export interface Trip {
   id: string;
@@ -26,71 +135,100 @@ export interface MoneyAmount {
   currency: string;
 }
 
+export interface BookingTripSummary {
+  tripId: string;
+  originTitle: string;
+  destinationTitle: string;
+  departureTime: string;
+  driverId: string;
+  driverFullName: string;
+  vehicleBrand: string;
+  vehicleModel: string;
+  vehiclePlate?: string;
+}
+
+export interface BookingPaymentIntent {
+  gatewayRef: string;
+  clientSecret?: string;
+  checkoutUrl?: string;
+  sandboxInitPoint?: string;
+  mode?: string;
+  amount?: MoneyAmount | number;
+  currency?: string;
+  status?: string;
+}
+
 export interface Booking {
   id: string;
   tripId: string;
   passengerId: string;
-  seatsRequested: number;
+  seatsRequested?: number;
+  seatsBooked?: number;
   status: BookingStatus;
-  paymentGatewayRef: string;
+  paymentGatewayRef?: string;
+  checkoutUrl?: string;
+  paymentIntent?: BookingPaymentIntent;
+  tripSummary?: BookingTripSummary;
+  expiresAt?: string;
   createdAt: string;
-  base_amount?: MoneyAmount;
-  platform_fee?: MoneyAmount;
-  total_price?: MoneyAmount;
+  confirmedAt?: string;
+  baseAmount?: MoneyAmount | number;
+  platformFee?: MoneyAmount | number;
+  totalPrice?: MoneyAmount | number;
 }
 
 export interface PlatformPricingConfig {
   id: string;
   currency: string;
-  passenger_service_fee_bps: number;
-  passenger_service_fee_percent: number;
-  passenger_fixed_fee: MoneyAmount;
-  early_cancel_fee_retention_bps: number;
-  early_cancel_fee_retention_percent: number;
-  late_cancel_window_hours: number;
-  late_cancel_fee_retention_bps: number;
-  late_cancel_fee_retention_percent: number;
-  late_cancel_passenger_refund_bps: number;
-  late_cancel_passenger_refund_percent: number;
-  late_cancel_driver_comp_bps: number;
-  late_cancel_driver_comp_percent: number;
-  late_cancel_platform_retention_bps: number;
-  late_cancel_platform_retention_percent: number;
-  fuel_price_per_liter?: MoneyAmount;
-  fuel_consumption_liters_per_100km?: number;
-  toll_rate_per_station?: MoneyAmount;
-  toll_interval_km?: number;
-  vehicle_depreciation_per_km?: MoneyAmount;
-  is_active: boolean;
-  updated_by?: string;
-  updated_at: string;
+  passengerServiceFeeBps: number;
+  passengerServiceFeePercent: number;
+  passengerFixedFee: MoneyAmount;
+  earlyCancelFeeRetentionBps: number;
+  earlyCancelFeeRetentionPercent: number;
+  lateCancelWindowHours: number;
+  lateCancelFeeRetentionBps: number;
+  lateCancelFeeRetentionPercent: number;
+  lateCancelPassengerRefundBps: number;
+  lateCancelPassengerRefundPercent: number;
+  lateCancelDriverCompBps: number;
+  lateCancelDriverCompPercent: number;
+  lateCancelPlatformRetentionBps: number;
+  lateCancelPlatformRetentionPercent: number;
+  fuelPricePerLiter?: MoneyAmount;
+  fuelConsumptionLitersPer100km?: number;
+  tollRatePerStation?: MoneyAmount;
+  tollIntervalKm?: number;
+  vehicleDepreciationPerKm?: MoneyAmount;
+  isActive: boolean;
+  updatedBy?: string;
+  updatedAt: string;
 }
 
 export interface BookingPricingQuote {
-  trip_id: string;
-  seats_requested: number;
+  tripId: string;
+  seatsRequested: number;
   currency: string;
-  unit_price: MoneyAmount;
-  base_amount: MoneyAmount;
-  platform_fee: MoneyAmount;
-  total_price: MoneyAmount;
-  driver_payout: MoneyAmount;
-  service_fee_bps: number;
-  service_fee_percent: number;
-  fixed_fee: MoneyAmount;
+  unitPrice: MoneyAmount;
+  baseAmount: MoneyAmount;
+  platformFee: MoneyAmount;
+  totalPrice: MoneyAmount;
+  driverPayout: MoneyAmount;
+  serviceFeeBps: number;
+  serviceFeePercent: number;
+  fixedFee: MoneyAmount;
 }
 
 export interface RefundBreakdown {
   id: string;
-  escrow_transaction_id: string;
-  booking_id: string;
-  passenger_refund_amount: MoneyAmount;
-  driver_compensation_amount: MoneyAmount;
-  platform_retained_amount: MoneyAmount;
-  refund_type: string;
-  gateway_refund_ref?: string;
-  processed_at: string;
-  created_at: string;
+  escrowTransactionId: string;
+  bookingId: string;
+  passengerRefundAmount: MoneyAmount;
+  driverCompensationAmount: MoneyAmount;
+  platformRetainedAmount: MoneyAmount;
+  refundType: string;
+  gatewayRefundRef?: string;
+  processedAt: string;
+  createdAt: string;
 }
 
 export interface EscrowTransaction {
@@ -105,6 +243,8 @@ export interface EscrowTransaction {
   status: EscrowStatus;
 }
 
+export type PhoneVisibility = 'BOOKING_ONLY' | 'PUBLIC' | 'HIDDEN';
+
 export interface Dispute {
   id: string;
   escrowTransactionId: string;
@@ -112,12 +252,69 @@ export interface Dispute {
   tripId: string;
   reporterId: string;
   defendantId: string;
-  reason: string;
+  reason: DisputeReason;
   description: string;
   evidenceUrls: string[] | null;
   status: DisputeStatus;
+  resolution?: string;
+  adminNotes?: string;
+  resolvedBy?: string;
+  resolvedAt?: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface Review {
+  id: string;
+  bookingId: string;
+  tripId: string;
+  reviewerId: string;
+  reviewedId: string;
+  reviewerName?: string;
+  rating: number;
+  comment: string;
+  createdAt: string;
+}
+
+export interface UserReputation {
+  userId: string;
+  ratingAvg: number;
+  ratingCount: number;
+  reviews: Review[];
+}
+
+export interface NotificationItem {
+  id: string;
+  userId: string;
+  type: string;
+  title: string;
+  message: string;
+  data?: Record<string, unknown>;
+  isRead: boolean;
+  readAt?: string | null;
+  createdAt: string;
+}
+
+export interface NotificationsListResponse {
+  items: NotificationItem[];
+  unreadCount: number;
+}
+
+export interface NotificationPreferences {
+  userId: string;
+  pushEnabled: boolean;
+  tripUpdatesEnabled: boolean;
+  messagesEnabled: boolean;
+  promotionsEnabled: boolean;
+  emailReceiptsEnabled: boolean;
+  updatedAt?: string;
+}
+
+export interface PrivacySettings {
+  userId: string;
+  phoneVisibility: PhoneVisibility;
+  biometricEnabled: boolean;
+  updatedAt?: string;
 }
 
 export interface ApiErrorResponse {

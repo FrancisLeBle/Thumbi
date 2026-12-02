@@ -8,6 +8,8 @@ import {
   AUTH_CHANGED_EVENT,
 } from './apiClient';
 
+import type { KYCStatus } from '../types/api';
+
 export type AuthProviderType = 'GOOGLE' | 'APPLE';
 
 export interface SocialLoginPayload {
@@ -22,14 +24,14 @@ export interface SocialLoginPayload {
 
 export interface LoginPayload {
   email: string;
-  password?: string;
+  password: string;
 }
 
 export interface RegisterPayload {
   email: string;
-  password?: string;
-  firstName?: string;
-  lastName?: string;
+  password: string;
+  firstName: string;
+  lastName: string;
   phone?: string;
   role?: 'PASSENGER' | 'DRIVER';
 }
@@ -37,12 +39,13 @@ export interface RegisterPayload {
 export interface AuthUser {
   id: string;
   email: string;
+  emailVerified?: boolean;
   firstName: string;
   lastName: string;
   avatarUrl?: string;
   phone?: string;
-  role: 'PASSENGER' | 'DRIVER';
-  kycStatus: 'NOT_STARTED' | 'PENDING_VERIFICATION' | 'APPROVED' | 'REJECTED';
+  role: 'PASSENGER' | 'DRIVER' | 'ADMIN';
+  kycStatus: KYCStatus;
   isDriverActive: boolean;
 }
 
@@ -52,6 +55,7 @@ export interface AuthResponse {
   tokenType: string;
   expiresIn: number;
   isNewUser?: boolean;
+  verificationEmailSent?: boolean;
   user: AuthUser;
 }
 
@@ -111,28 +115,104 @@ export async function refreshSession(token?: string): Promise<AuthResponse> {
 }
 
 /**
- * Inicia sesión de usuario conectando con el backend.
+ * Inicia sesión con correo electrónico y contraseña contra el backend.
+ * Endpoint: POST /v1/auth/login
  */
 export async function loginWithEmail(payload: LoginPayload): Promise<AuthResponse> {
-  return socialLogin({
-    provider: 'GOOGLE',
-    idToken: payload.password || payload.email,
-    email: payload.email,
+  const res = await apiClient.post<AuthResponse>('/v1/auth/login', {
+    email: payload.email.trim(),
+    password: payload.password,
+  });
+
+  if (res?.accessToken) {
+    setAuthToken(res.accessToken);
+  }
+
+  return res;
+}
+
+/**
+ * Registra una nueva cuenta de usuario con correo electrónico y contraseña.
+ * Endpoint: POST /v1/auth/register
+ */
+export async function registerWithEmail(payload: RegisterPayload): Promise<AuthResponse> {
+  const res = await apiClient.post<AuthResponse>('/v1/auth/register', {
+    email: payload.email.trim(),
+    password: payload.password,
+    first_name: payload.firstName.trim(),
+    last_name: payload.lastName.trim(),
+    ...(payload.phone ? { phone: payload.phone.trim() } : {}),
+    ...(payload.role ? { role: payload.role } : {}),
+  });
+
+  if (res?.accessToken) {
+    setAuthToken(res.accessToken);
+  }
+
+  return res;
+}
+
+/**
+ * Verifica el correo electrónico consumiendo un token de un solo uso.
+ * Endpoint: POST /v1/auth/verify-email
+ */
+export async function verifyEmail(token: string): Promise<{ message: string; user: AuthUser }> {
+  return apiClient.post<{ message: string; user: AuthUser }>('/v1/auth/verify-email', {
+    token: token.trim(),
   });
 }
 
 /**
- * Registra una nueva cuenta de usuario conectando con el backend.
+ * Reenvía el correo de verificación de cuenta al usuario autenticado.
+ * Endpoint: POST /v1/auth/resend-verification
  */
-export async function registerWithEmail(payload: RegisterPayload): Promise<AuthResponse> {
-  return socialLogin({
-    provider: 'GOOGLE',
-    idToken: payload.password || payload.email,
-    email: payload.email,
-    firstName: payload.firstName,
-    lastName: payload.lastName,
-    phone: payload.phone,
-    role: payload.role,
+export async function resendVerificationEmail(): Promise<{
+  message: string;
+  verificationEmailSent?: boolean;
+}> {
+  requireActiveSession('Debes iniciar sesión para reenviar la verificación de tu correo.');
+  return apiClient.post<{ message: string; verificationEmailSent?: boolean }>(
+    '/v1/auth/resend-verification',
+    {}
+  );
+}
+
+/**
+ * Solicita instrucciones para restablecer la contraseña (respuesta uniforme anti-enumeración).
+ * Endpoint: POST /v1/auth/forgot-password
+ */
+export async function forgotPassword(email: string): Promise<{ message: string }> {
+  return apiClient.post<{ message: string }>('/v1/auth/forgot-password', {
+    email: email.trim(),
+  });
+}
+
+/**
+ * Restablece la contraseña utilizando el token de un solo uso recibido por correo.
+ * Endpoint: POST /v1/auth/reset-password
+ */
+export async function resetPassword(
+  token: string,
+  newPassword: string
+): Promise<{ message: string }> {
+  return apiClient.post<{ message: string }>('/v1/auth/reset-password', {
+    token: token.trim(),
+    new_password: newPassword,
+  });
+}
+
+/**
+ * Cambia la contraseña del usuario autenticado validando su contraseña vigente.
+ * Endpoint: POST /v1/auth/change-password
+ */
+export async function changePassword(
+  currentPassword: string,
+  newPassword: string
+): Promise<{ message: string }> {
+  requireActiveSession('Debes iniciar sesión para cambiar tu contraseña.');
+  return apiClient.post<{ message: string }>('/v1/auth/change-password', {
+    current_password: currentPassword,
+    new_password: newPassword,
   });
 }
 
@@ -169,12 +249,6 @@ export async function logout(): Promise<void> {
     // Continuar con la limpieza local incluso si la red falla
   } finally {
     clearAuthToken();
-    try {
-      localStorage.removeItem('thumbi_user_profile');
-      localStorage.removeItem('thumbi_trips');
-    } catch {
-      // Ignorar errores de almacenamiento
-    }
     if (typeof window !== 'undefined') {
       window.dispatchEvent(
         new CustomEvent<{ authenticated: boolean }>(AUTH_CHANGED_EVENT, {
@@ -192,6 +266,11 @@ export const authService = {
   login: loginWithEmail,
   loginWithEmail,
   registerWithEmail,
+  verifyEmail,
+  resendVerificationEmail,
+  forgotPassword,
+  resetPassword,
+  changePassword,
   hasActiveSession,
   requireActiveSession,
   logout,

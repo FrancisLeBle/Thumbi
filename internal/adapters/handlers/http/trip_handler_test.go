@@ -50,6 +50,14 @@ func (m *MockTripService) GetTripByID(ctx context.Context, tripID uuid.UUID) (*p
 	return args.Get(0).(*ports.TripDetailDTO), args.Error(1)
 }
 
+func (m *MockTripService) GetDriverTrips(ctx context.Context, driverID uuid.UUID, limit, offset int) ([]*ports.TripDTO, error) {
+	args := m.Called(ctx, driverID, limit, offset)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).([]*ports.TripDTO), args.Error(1)
+}
+
 func (m *MockTripService) CancelTrip(ctx context.Context, tripID, driverID uuid.UUID) error {
 	args := m.Called(ctx, tripID, driverID)
 	return args.Error(0)
@@ -296,6 +304,7 @@ func TestTripHandler_CreateTrip(t *testing.T) {
 func TestTripHandler_SearchTrips(t *testing.T) {
 	tripID101 := uuid.MustParse("01960000-0000-7000-8000-000000000102")
 	driverID1 := uuid.MustParse("01960000-0000-7000-8000-000000000201")
+	authUserID := uuid.MustParse("01960000-0000-7000-8000-000000000299")
 
 	t.Run("devuelve resultados de búsqueda coincidentes (200 OK)", func(t *testing.T) {
 		mockSvc := new(MockTripService)
@@ -304,10 +313,9 @@ func TestTripHandler_SearchTrips(t *testing.T) {
 			{
 				ID:                   tripID101,
 				DriverID:             driverID1,
-				DriverFullName:       "Alejandro Sanz",
+				DriverFirstName:      "Alejandro",
 				VehicleBrand:         "Ford",
 				VehicleModel:         "Focus",
-				VehiclePlate:         "AA999ZZ",
 				OriginTitle:          "Buenos Aires",
 				DestinationTitle:     "Rosario",
 				AvailableSeats:       2,
@@ -324,9 +332,10 @@ func TestTripHandler_SearchTrips(t *testing.T) {
 			return q.RequiredSeats == 2 && q.ToleranceMeters == 8000.0
 		})).Return(expectedResults, nil)
 
-		router := setupTripTestRouter(mockSvc, uuid.Nil)
+		router := setupTripTestRouter(mockSvc, authUserID)
 
 		req, _ := http.NewRequest(http.MethodGet, "/v1/trips/search?orig_lat=-34.6037&orig_lon=-58.3816&dest_lat=-32.9468&dest_lon=-60.6393&seats=2&radius_meters=8000", nil)
+		req.Header.Set("Authorization", "Bearer valid-token")
 		w := httptest.NewRecorder()
 		router.ServeHTTP(w, req)
 
@@ -337,15 +346,29 @@ func TestTripHandler_SearchTrips(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, 1, resp.Count)
 		assert.Equal(t, tripID101, resp.Results[0].ID)
-		assert.Equal(t, "Alejandro Sanz", resp.Results[0].DriverFullName)
+		assert.Equal(t, "Alejandro", resp.Results[0].DriverFirstName)
+		assert.NotContains(t, w.Body.String(), "vehicle_plate")
+		assert.NotContains(t, w.Body.String(), "driver_full_name")
+	})
+
+	t.Run("rechaza con 401 Unauthorized si no está autenticado", func(t *testing.T) {
+		mockSvc := new(MockTripService)
+		router := setupTripTestRouter(mockSvc, uuid.Nil)
+
+		req, _ := http.NewRequest(http.MethodGet, "/v1/trips/search?orig_lat=-34.6037&orig_lon=-58.3816&dest_lat=-32.9468&dest_lon=-60.6393", nil)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+
+		assert.Equal(t, http.StatusUnauthorized, w.Code)
 	})
 
 	t.Run("falla con 400 Bad Request si faltan coordenadas de búsqueda", func(t *testing.T) {
 		mockSvc := new(MockTripService)
-		router := setupTripTestRouter(mockSvc, uuid.Nil)
+		router := setupTripTestRouter(mockSvc, authUserID)
 
 		// Falta dest_lat y dest_lon
 		req, _ := http.NewRequest(http.MethodGet, "/v1/trips/search?orig_lat=-34.6037&orig_lon=-58.3816", nil)
+		req.Header.Set("Authorization", "Bearer valid-token")
 		w := httptest.NewRecorder()
 		router.ServeHTTP(w, req)
 
@@ -356,8 +379,9 @@ func TestTripHandler_SearchTrips(t *testing.T) {
 func TestTripHandler_GetTripByID(t *testing.T) {
 	tripDetailID := uuid.MustParse("01960000-0000-7000-8000-000000000103")
 	nonExistentID := uuid.MustParse("01960000-0000-7000-8000-000000000199")
+	authUserID := uuid.MustParse("01960000-0000-7000-8000-000000000299")
 
-	t.Run("devuelve 200 OK con detalle y matriz de costos", func(t *testing.T) {
+	t.Run("devuelve 200 OK con detalle enmascarado y matriz de costos", func(t *testing.T) {
 		mockSvc := new(MockTripService)
 		mockDetail := &ports.TripDetailDTO{
 			Trip: &ports.TripDTO{
@@ -365,6 +389,17 @@ func TestTripHandler_GetTripByID(t *testing.T) {
 				OriginTitle:  "Buenos Aires",
 				Currency:     domain.CurrencyARS,
 				PricePerSeat: domain.MoneyFromCents(1000000, domain.CurrencyARS),
+			},
+			Driver: &ports.PublicTripDriverDTO{
+				ID:         uuid.MustParse("01960000-0000-7000-8000-000000000201"),
+				FirstName:  "Lucía",
+				IsVerified: true,
+			},
+			Vehicle: &ports.PublicTripVehicleDTO{
+				ID:    uuid.MustParse("01960000-0000-7000-8000-000000000301"),
+				Brand: "Toyota",
+				Model: "Corolla",
+				Year:  2022,
 			},
 			CostMatrix: domain.CostMatrix{
 				TotalSharedCost: domain.MoneyFromCents(3105000, domain.CurrencyARS),
@@ -375,20 +410,37 @@ func TestTripHandler_GetTripByID(t *testing.T) {
 
 		mockSvc.On("GetTripByID", mock.Anything, tripDetailID).Return(mockDetail, nil)
 
-		router := setupTripTestRouter(mockSvc, uuid.Nil)
+		router := setupTripTestRouter(mockSvc, authUserID)
 		req, _ := http.NewRequest(http.MethodGet, "/v1/trips/"+tripDetailID.String(), nil)
+		req.Header.Set("Authorization", "Bearer valid-token")
 		w := httptest.NewRecorder()
 		router.ServeHTTP(w, req)
 
 		assert.Equal(t, http.StatusOK, w.Code)
+		bodyStr := w.Body.String()
+		assert.Contains(t, bodyStr, "Lucía")
+		assert.NotContains(t, bodyStr, "plate_number")
+		assert.NotContains(t, bodyStr, "last_name")
+	})
+
+	t.Run("rechaza con 401 Unauthorized si no está autenticado", func(t *testing.T) {
+		mockSvc := new(MockTripService)
+		router := setupTripTestRouter(mockSvc, uuid.Nil)
+
+		req, _ := http.NewRequest(http.MethodGet, "/v1/trips/"+tripDetailID.String(), nil)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+
+		assert.Equal(t, http.StatusUnauthorized, w.Code)
 	})
 
 	t.Run("devuelve 404 Not Found si el viaje no existe", func(t *testing.T) {
 		mockSvc := new(MockTripService)
 		mockSvc.On("GetTripByID", mock.Anything, nonExistentID).Return(nil, domain.ErrTripNotFound)
 
-		router := setupTripTestRouter(mockSvc, uuid.Nil)
+		router := setupTripTestRouter(mockSvc, authUserID)
 		req, _ := http.NewRequest(http.MethodGet, "/v1/trips/"+nonExistentID.String(), nil)
+		req.Header.Set("Authorization", "Bearer valid-token")
 		w := httptest.NewRecorder()
 		router.ServeHTTP(w, req)
 
@@ -431,5 +483,59 @@ func TestTripHandler_CancelTrip(t *testing.T) {
 		router.ServeHTTP(w, req)
 
 		assert.Equal(t, http.StatusForbidden, w.Code)
+	})
+}
+
+func TestTripHandler_MyTrips(t *testing.T) {
+	driverID := uuid.MustParse("01960000-0000-7000-8000-000000000201")
+	tripID := uuid.MustParse("01960000-0000-7000-8000-000000000105")
+	vehicleID := uuid.MustParse("01960000-0000-7000-8000-000000000301")
+
+	t.Run("retorna 401 Unauthorized sin token", func(t *testing.T) {
+		mockSvc := new(MockTripService)
+		router := setupTripTestRouter(mockSvc, uuid.Nil)
+
+		req, _ := http.NewRequest(http.MethodGet, "/v1/trips/my-trips", nil)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+
+		assert.Equal(t, http.StatusUnauthorized, w.Code)
+	})
+
+	t.Run("lista viajes propios del conductor autenticado (200 OK)", func(t *testing.T) {
+		mockSvc := new(MockTripService)
+		expectedTrips := []*ports.TripDTO{
+			{
+				ID:               tripID,
+				DriverID:         driverID,
+				VehicleID:        vehicleID,
+				OriginTitle:      "Retiro, Buenos Aires",
+				DestinationTitle: "Mar del Plata",
+				TotalSeatsOffered: 3,
+				AvailableSeats:   2,
+				Currency:         domain.CurrencyARS,
+				PricePerSeat:     domain.MoneyFromCents(1950000, domain.CurrencyARS),
+				CapPricePerSeat:  domain.MoneyFromCents(2300000, domain.CurrencyARS),
+				Status:           domain.TripStatusPublished,
+			},
+		}
+
+		mockSvc.On("GetDriverTrips", mock.Anything, driverID, 10, 5).Return(expectedTrips, nil)
+
+		router := setupTripTestRouter(mockSvc, driverID)
+		req, _ := http.NewRequest(http.MethodGet, "/v1/trips/my-trips?limit=10&offset=5", nil)
+		req.Header.Set("Authorization", "Bearer valid-token")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+
+		assert.Equal(t, http.StatusOK, w.Code)
+		var resp adapterHttp.MyTripsResponse
+		err := json.Unmarshal(w.Body.Bytes(), &resp)
+		require.NoError(t, err)
+		assert.Equal(t, 1, resp.Count)
+		require.Len(t, resp.Trips, 1)
+		assert.Equal(t, "Retiro, Buenos Aires", resp.Trips[0].OriginTitle)
+		assert.Equal(t, domain.TripStatusPublished, resp.Trips[0].Status)
+		mockSvc.AssertExpectations(t)
 	})
 }

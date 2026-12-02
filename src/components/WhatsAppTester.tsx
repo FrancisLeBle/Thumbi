@@ -492,18 +492,19 @@ func (s *bookingService) GetContactLink(ctx context.Context, bookingID, requesti
 	if booking.PassengerID != requestingUserID {
 		return nil, domain.ErrUnauthorized
 	}
+	if booking.Status != domain.BookingStatusConfirmed && booking.Status != domain.BookingStatusCompleted {
+		return nil, domain.ErrBookingNotConfirmed
+	}
 	trip, err := s.tripRepo.FindByID(ctx, booking.TripID)
 	if err != nil || trip == nil {
 		return nil, domain.ErrTripNotFound
 	}
-	driverPhone := "+54 9 11 1234-5678"
-	if s.userRepo != nil {
-		if driver, _ := s.userRepo.GetByID(ctx, trip.DriverID); driver != nil && driver.Phone != "" {
-			driverPhone = driver.Phone
-		}
+	driver, err := s.userRepo.GetByID(ctx, trip.DriverID)
+	if err != nil || driver == nil || strings.TrimSpace(driver.Phone) == "" {
+		return nil, domain.ErrDriverPhoneRequired
 	}
 	whatsappURL := whatsapp.GenerateWhatsAppLink(
-		driverPhone,
+		driver.Phone,
 		booking.ID,
 		trip.OriginTitle,
 		trip.DestinationTitle,
@@ -512,7 +513,7 @@ func (s *bookingService) GetContactLink(ctx context.Context, bookingID, requesti
 	)
 	return &ports.ContactLinkDTO{
 		WhatsAppURL: whatsappURL,
-		DriverPhone: driverPhone,
+		DriverPhone: driver.Phone,
 	}, nil
 }`}
             </pre>

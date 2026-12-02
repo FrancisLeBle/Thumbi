@@ -33,11 +33,24 @@ type SessionRepository interface {
 	Delete(ctx context.Context, sessionID uuid.UUID) error
 }
 
+// SessionBulkDeleter permite revocar todas las sesiones activas de un usuario (ej. tras restablecer contraseña).
+type SessionBulkDeleter interface {
+	DeleteByUserID(ctx context.Context, userID uuid.UUID) error
+}
+
+// AuthTokenRepository gestiona tokens hasheados de un solo uso para verificación de correo y recuperación de contraseña.
+type AuthTokenRepository interface {
+	Create(ctx context.Context, token *domain.AuthToken) error
+	RevokeActiveByUser(ctx context.Context, userID uuid.UUID, purpose domain.AuthTokenPurpose, revokedAt time.Time) error
+	ConsumeByTokenHash(ctx context.Context, purpose domain.AuthTokenPurpose, tokenHash string, now time.Time) (*domain.AuthToken, error)
+}
+
 // KYCRepository define el contrato para el historial y seguimiento de verificaciones KYC
 type KYCRepository interface {
 	Create(ctx context.Context, kyc *domain.KYCVerification) error
 	GetByID(ctx context.Context, id uuid.UUID) (*domain.KYCVerification, error)
 	GetLatestByUserID(ctx context.Context, userID uuid.UUID) (*domain.KYCVerification, error)
+	ListPending(ctx context.Context, limit, offset int) ([]*domain.KYCVerification, error)
 	Update(ctx context.Context, kyc *domain.KYCVerification) error
 }
 
@@ -46,8 +59,11 @@ type VehicleRepository interface {
 	Create(ctx context.Context, vehicle *domain.Vehicle) error
 	GetByID(ctx context.Context, id uuid.UUID) (*domain.Vehicle, error)
 	GetByUserID(ctx context.Context, userID uuid.UUID) (*domain.Vehicle, error)
+	ListByUserID(ctx context.Context, userID uuid.UUID) ([]*domain.Vehicle, error)
+	ListPending(ctx context.Context, limit, offset int) ([]*domain.Vehicle, error)
 	GetByPlateNumber(ctx context.Context, plateNumber string) (*domain.Vehicle, error)
 	Update(ctx context.Context, vehicle *domain.Vehicle) error
+	SetActive(ctx context.Context, userID, vehicleID uuid.UUID) ([]*domain.Vehicle, error)
 }
 
 // SearchTripsParams contiene los criterios de búsqueda geoespacial para la consulta en PostGIS
@@ -66,11 +82,9 @@ type SearchTripsParams struct {
 type MatchedTripRecord struct {
 	Trip                 domain.Trip
 	DriverFirstName      string
-	DriverLastName       string
 	DriverAvatarURL      string
 	VehicleBrand         string
 	VehicleModel         string
-	VehiclePlate         string
 	RoutePreviewPolyline string
 	PickupWalkDistanceM  float64
 	DropoffWalkDistanceM float64
@@ -91,6 +105,8 @@ type TxManager = TransactionManager
 type TripRepository interface {
 	Save(ctx context.Context, trip *domain.Trip) error
 	FindByID(ctx context.Context, id uuid.UUID) (*domain.Trip, error)
+	// FindByDriverID lista los viajes publicados por un conductor autenticado ordenados de más reciente a más antiguo.
+	FindByDriverID(ctx context.Context, driverID uuid.UUID, limit, offset int) ([]*domain.Trip, error)
 	// FindByIDsForUpdate bloquea y retorna múltiples viajes en orden determinista de ID para coordinación en lote.
 	FindByIDsForUpdate(ctx context.Context, ids []uuid.UUID) ([]*domain.Trip, error)
 	SearchMatchingTrips(ctx context.Context, params SearchTripsParams) ([]MatchedTripRecord, error)
@@ -147,10 +163,26 @@ type DisputeRepository interface {
 	FindByEscrowID(ctx context.Context, escrowID uuid.UUID) (*domain.Dispute, error)
 	Update(ctx context.Context, dispute *domain.Dispute) error
 	List(ctx context.Context, limit, offset int) ([]*domain.Dispute, error)
+	ListByUserID(ctx context.Context, userID uuid.UUID, limit, offset int) ([]*domain.Dispute, error)
 }
 
 // PricingConfigRepository define el contrato de persistencia para la configuración dinámica de comisiones y retenciones
 type PricingConfigRepository interface {
 	GetActive(ctx context.Context) (*domain.PlatformPricingConfig, error)
 	UpdateActive(ctx context.Context, cfg *domain.PlatformPricingConfig) error
+}
+
+// NotificationRepository persiste y consulta notificaciones in-app de usuarios ($0 costo).
+type NotificationRepository interface {
+	Create(ctx context.Context, notif *domain.UserNotification) error
+	ListByUserID(ctx context.Context, userID uuid.UUID, limit, offset int) ([]*domain.UserNotification, int, error)
+	MarkAsRead(ctx context.Context, notificationID, userID uuid.UUID, readAt time.Time) (*domain.UserNotification, error)
+}
+
+// UserSettingsRepository persiste las preferencias de notificación y privacidad del usuario.
+type UserSettingsRepository interface {
+	GetNotificationPreferences(ctx context.Context, userID uuid.UUID) (*domain.NotificationPreferences, error)
+	UpsertNotificationPreferences(ctx context.Context, prefs *domain.NotificationPreferences) error
+	GetPrivacySettings(ctx context.Context, userID uuid.UUID) (*domain.PrivacySettings, error)
+	UpsertPrivacySettings(ctx context.Context, settings *domain.PrivacySettings) error
 }

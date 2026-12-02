@@ -260,9 +260,13 @@ func isDevEnvironment(configuredEnv string) bool {
 	switch env {
 	case "development", "local":
 		return true
-	default:
-		// Detecta si la ejecución proviene del runner de pruebas de Go (go test)
+	case "":
+		// Solo si no se declaró explícitamente ningún entorno y corre bajo `go test`.
 		return isRunningTests()
+	default:
+		// Entornos declarados distintos a local/development (ej. production, staging)
+		// NUNCA degradan a tokens mock ni siquiera durante la ejecución de pruebas.
+		return false
 	}
 }
 
@@ -285,10 +289,18 @@ func NewGoogleOAuthProvider(clientID string) ports.OAuthProvider {
 
 // NewGoogleOAuthProviderWithEnv permite inyectar explícitamente el entorno de ejecución
 func NewGoogleOAuthProviderWithEnv(clientID, environment string) ports.OAuthProvider {
+	return NewGoogleOAuthProviderWithOptions(clientID, environment, GoogleJWKSURL)
+}
+
+// NewGoogleOAuthProviderWithOptions permite inyectar clientID, entorno y URL JWKS (útil para pruebas deterministas).
+func NewGoogleOAuthProviderWithOptions(clientID, environment, jwksURL string) ports.OAuthProvider {
+	if strings.TrimSpace(jwksURL) == "" {
+		jwksURL = GoogleJWKSURL
+	}
 	return &GoogleOAuthProvider{
 		clientID:    clientID,
 		environment: environment,
-		jwksManager: NewJWKSManager(GoogleJWKSURL),
+		jwksManager: NewJWKSManager(jwksURL),
 	}
 }
 
@@ -341,10 +353,14 @@ func (p *GoogleOAuthProvider) ValidateToken(ctx context.Context, idToken string)
 	// -------------------------------------------------------------------------
 	// CONTROL DE SEGURIDAD 3: Verificación Criptográfica de Firma con JWKS de Google
 	// -------------------------------------------------------------------------
+	if !isDevEnvironment(p.environment) && strings.TrimSpace(p.clientID) == "" {
+		return nil, fmt.Errorf("%w: GOOGLE_CLIENT_ID no configurado en entorno no local", ErrAudienceMismatch)
+	}
+
 	claims := &GoogleClaims{}
 	token, err := jwt.ParseWithClaims(idToken, claims, func(t *jwt.Token) (interface{}, error) {
 		// Validar que el algoritmo de firma sea estrictamente RSA RS256 (previene ataques de sustitución 'none' o 'HS256')
-		if _, ok := t.Method.(*jwt.SigningMethodRSA); !ok {
+		if _, ok := t.Method.(*jwt.SigningMethodRSA); !ok || t.Header["alg"] != jwt.SigningMethodRS256.Alg() {
 			return nil, fmt.Errorf("%w: algoritmo inesperado '%v', se espera RS256", ErrUnsupportedAlgorithm, t.Header["alg"])
 		}
 
@@ -360,7 +376,7 @@ func (p *GoogleOAuthProvider) ValidateToken(ctx context.Context, idToken string)
 
 		// Obtener la clave pública verificada desde el JWKS oficial de Google
 		return p.jwksManager.GetKey(ctx, kid)
-	})
+	}, jwt.WithValidMethods([]string{jwt.SigningMethodRS256.Alg()}))
 
 	if err != nil || !token.Valid {
 		return nil, fmt.Errorf("%w: fallo en verificación de firma con Google: %v", ErrInvalidSocialToken, err)
@@ -452,10 +468,18 @@ func NewAppleOAuthProvider(clientID string) ports.OAuthProvider {
 
 // NewAppleOAuthProviderWithEnv permite inyectar explícitamente el entorno de ejecución
 func NewAppleOAuthProviderWithEnv(clientID, environment string) ports.OAuthProvider {
+	return NewAppleOAuthProviderWithOptions(clientID, environment, AppleJWKSURL)
+}
+
+// NewAppleOAuthProviderWithOptions permite inyectar clientID, entorno y URL JWKS (útil para pruebas deterministas).
+func NewAppleOAuthProviderWithOptions(clientID, environment, jwksURL string) ports.OAuthProvider {
+	if strings.TrimSpace(jwksURL) == "" {
+		jwksURL = AppleJWKSURL
+	}
 	return &AppleOAuthProvider{
 		clientID:    clientID,
 		environment: environment,
-		jwksManager: NewJWKSManager(AppleJWKSURL),
+		jwksManager: NewJWKSManager(jwksURL),
 	}
 }
 
@@ -508,10 +532,14 @@ func (p *AppleOAuthProvider) ValidateToken(ctx context.Context, idToken string) 
 	// -------------------------------------------------------------------------
 	// CONTROL DE SEGURIDAD 3: Verificación Criptográfica de Firma con JWKS de Apple
 	// -------------------------------------------------------------------------
+	if !isDevEnvironment(p.environment) && strings.TrimSpace(p.clientID) == "" {
+		return nil, fmt.Errorf("%w: APPLE_CLIENT_ID no configurado en entorno no local", ErrAudienceMismatch)
+	}
+
 	claims := &AppleClaims{}
 	token, err := jwt.ParseWithClaims(idToken, claims, func(t *jwt.Token) (interface{}, error) {
 		// Validar que el algoritmo de firma sea estrictamente RSA RS256
-		if _, ok := t.Method.(*jwt.SigningMethodRSA); !ok {
+		if _, ok := t.Method.(*jwt.SigningMethodRSA); !ok || t.Header["alg"] != jwt.SigningMethodRS256.Alg() {
 			return nil, fmt.Errorf("%w: algoritmo inesperado '%v', se espera RS256", ErrUnsupportedAlgorithm, t.Header["alg"])
 		}
 
@@ -527,7 +555,7 @@ func (p *AppleOAuthProvider) ValidateToken(ctx context.Context, idToken string) 
 
 		// Obtener la clave pública verificada desde el JWKS oficial de Apple
 		return p.jwksManager.GetKey(ctx, kid)
-	})
+	}, jwt.WithValidMethods([]string{jwt.SigningMethodRS256.Alg()}))
 
 	if err != nil || !token.Valid {
 		return nil, fmt.Errorf("%w: fallo en verificación de firma con Apple: %v", ErrInvalidSocialToken, err)

@@ -2,9 +2,12 @@ package services_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -480,5 +483,319 @@ func TestAuthService_GetCurrentUser(t *testing.T) {
 		assert.ErrorIs(t, err, domain.ErrUserNotFound)
 		assert.Nil(t, user)
 		userRepo.AssertExpectations(t)
+	})
+}
+
+func TestAuthService_RegisterWithEmail(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("registra usuario, hashea contraseña, emite token de verificación y envía email", func(t *testing.T) {
+		userRepo := new(MockUserRepository)
+		sessionRepo := new(MockSessionRepository)
+		tokenRepo := new(MockAuthTokenRepository)
+		emailSender := new(MockEmailSender)
+		hasher := new(MockPasswordHasher)
+
+		service := services.NewAuthServiceWithOptions(
+			userRepo,
+			sessionRepo,
+			nil,
+			nil,
+			services.WithAuthTokenRepository(tokenRepo),
+			services.WithEmailSender(emailSender),
+			services.WithPasswordHasher(hasher),
+			services.WithAuthAppURL("https://thumbi.app"),
+		)
+
+		hasher.On("Hash", "SuperSecreta123!").Return("$2a$12$hashedpassword", nil)
+		userRepo.On("GetByEmail", ctx, "lucia@example.com").Return(nil, domain.ErrUserNotFound)
+		userRepo.On("Create", ctx, mock.MatchedBy(func(u *domain.User) bool {
+			return u.Email == "lucia@example.com" &&
+				u.Provider == domain.ProviderEmail &&
+				!u.EmailVerified &&
+				u.PasswordHash == "$2a$12$hashedpassword" &&
+				u.Phone == "+5491155551111"
+		})).Return(nil)
+		tokenRepo.On("RevokeActiveByUser", ctx, mock.AnythingOfType("uuid.UUID"), domain.TokenPurposeEmailVerification, mock.AnythingOfType("time.Time")).Return(nil)
+		var storedHash string
+		tokenRepo.On("Create", ctx, mock.MatchedBy(func(tok *domain.AuthToken) bool {
+			storedHash = tok.TokenHash
+			return tok.Purpose == domain.TokenPurposeEmailVerification && len(tok.TokenHash) == 64
+		})).Return(nil)
+		var capturedRawToken string
+		emailSender.On("SendVerificationEmail", ctx, "lucia@example.com", "Lucía", mock.MatchedBy(func(verifyURL string) bool {
+			return strings.HasPrefix(verifyURL, "https://thumbi.app/?verify_token=")
+		}), mock.MatchedBy(func(rawTok string) bool {
+			capturedRawToken = rawTok
+			return rawTok != ""
+		})).Return(nil)
+		sessionRepo.On("Save", ctx, mock.AnythingOfType("*domain.Session"), domain.SessionTTL).Return(nil)
+
+		res, err := service.RegisterWithEmail(ctx, ports.EmailRegisterInput{
+			Email:     "  Lucia@Example.com ",
+			Password:  "SuperSecreta123!",
+			FirstName: "Lucía",
+			LastName:  "Gómez",
+			Phone:     "+5491155551111",
+			Role:      domain.RolePassenger,
+			UserAgent: "ThumbiWeb",
+			ClientIP:  "190.18.20.1",
+		})
+
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		assert.True(t, res.IsNewUser)
+		assert.True(t, res.VerificationEmailSent)
+		assert.False(t, res.User.EmailVerified)
+		assert.Equal(t, domain.ProviderEmail, res.User.Provider)
+		assertValidOpaqueToken(t, res.AccessToken)
+
+		expectedHash := sha256.Sum256([]byte(capturedRawToken))
+		assert.Equal(t, hex.EncodeToString(expectedHash[:]), storedHash)
+
+		userRepo.AssertExpectations(t)
+		tokenRepo.AssertExpectations(t)
+		emailSender.AssertExpectations(t)
+		hasher.AssertExpectations(t)
+		sessionRepo.AssertExpectations(t)
+	})
+
+	t.Run("rechaza correo duplicado y contraseña débil", func(t *testing.T) {
+		userRepo := new(MockUserRepository)
+		sessionRepo := new(MockSessionRepository)
+		hasher := new(MockPasswordHasher)
+
+		service := services.NewAuthServiceWithOptions(
+			userRepo,
+			sessionRepo,
+			nil,
+			nil,
+			services.WithPasswordHasher(hasher),
+		)
+
+		hasher.On("Hash", "123").Return("", domain.ErrWeakPassword).Once()
+		_, err := service.RegisterWithEmail(ctx, ports.EmailRegisterInput{
+			Email:     "nuevo@example.com",
+			Password:  "123",
+			FirstName: "Juan",
+			LastName:  "Pérez",
+		})
+		assert.ErrorIs(t, err, domain.ErrWeakPassword)
+
+		existing := domain.NewUser(uuid.New(), "dup@example.com", "Dup", "User", "", domain.ProviderEmail, "id-1")
+		hasher.On("Hash", "ClaveFuerte123!").Return("$2a$12$hash", nil).Once()
+		userRepo.On("GetByEmail", ctx, "dup@example.com").Return(existing, nil).Once()
+		_, err = service.RegisterWithEmail(ctx, ports.EmailRegisterInput{
+			Email:     "dup@example.com",
+			Password:  "ClaveFuerte123!",
+			FirstName: "Juan",
+			LastName:  "Pérez",
+		})
+		assert.ErrorIs(t, err, domain.ErrUserAlreadyExists)
+		sessionRepo.AssertNotCalled(t, "Save", mock.Anything, mock.Anything, mock.Anything)
+	})
+}
+
+func TestAuthService_LoginWithEmail(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("autentica credenciales válidas y rechaza contraseña errónea o cuenta sin hash", func(t *testing.T) {
+		userRepo := new(MockUserRepository)
+		sessionRepo := new(MockSessionRepository)
+		hasher := new(MockPasswordHasher)
+
+		service := services.NewAuthServiceWithOptions(
+			userRepo,
+			sessionRepo,
+			nil,
+			nil,
+			services.WithPasswordHasher(hasher),
+		)
+
+		userID := uuid.New()
+		user := domain.NewUser(userID, "user@example.com", "Sofía", "Ríos", "", domain.ProviderEmail, userID.String())
+		user.PasswordHash = "$2a$12$validhash"
+
+		userRepo.On("GetByEmail", ctx, "user@example.com").Return(user, nil).Once()
+		hasher.On("Compare", "$2a$12$validhash", "Correcta123!").Return(nil).Once()
+		sessionRepo.On("Save", ctx, mock.AnythingOfType("*domain.Session"), domain.SessionTTL).Return(nil).Once()
+
+		res, err := service.LoginWithEmail(ctx, ports.EmailLoginInput{
+			Email:    "USER@example.com",
+			Password: "Correcta123!",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, userID, res.User.ID)
+		assertValidOpaqueToken(t, res.AccessToken)
+
+		// Contraseña incorrecta
+		userRepo.On("GetByEmail", ctx, "user@example.com").Return(user, nil).Once()
+		hasher.On("Compare", "$2a$12$validhash", "WrongPass!").Return(domain.ErrInvalidCredentials).Once()
+		_, err = service.LoginWithEmail(ctx, ports.EmailLoginInput{
+			Email:    "user@example.com",
+			Password: "WrongPass!",
+		})
+		assert.ErrorIs(t, err, domain.ErrInvalidCredentials)
+
+		// Usuario inexistente ejecuta dummy Compare para mitigar timing attack
+		userRepo.On("GetByEmail", ctx, "ghost@example.com").Return(nil, domain.ErrUserNotFound).Once()
+		hasher.On("Compare", mock.AnythingOfType("string"), "Whatever123!").Return(domain.ErrInvalidCredentials).Once()
+		_, err = service.LoginWithEmail(ctx, ports.EmailLoginInput{
+			Email:    "ghost@example.com",
+			Password: "Whatever123!",
+		})
+		assert.ErrorIs(t, err, domain.ErrInvalidCredentials)
+		hasher.AssertExpectations(t)
+	})
+}
+
+func TestAuthService_VerifyEmail_And_PasswordResetFlows(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("VerifyEmail marca email_verified=true y mapea expiración/reuso", func(t *testing.T) {
+		userRepo := new(MockUserRepository)
+		sessionRepo := new(MockSessionRepository)
+		tokenRepo := new(MockAuthTokenRepository)
+
+		service := services.NewAuthServiceWithOptions(
+			userRepo,
+			sessionRepo,
+			nil,
+			nil,
+			services.WithAuthTokenRepository(tokenRepo),
+		)
+
+		userID := uuid.New()
+		user := domain.NewUser(userID, "verify@example.com", "Ana", "Mora", "", domain.ProviderEmail, userID.String())
+		user.EmailVerified = false
+
+		rawToken := "verify-raw-token"
+		sum := sha256.Sum256([]byte(rawToken))
+		tokenHash := hex.EncodeToString(sum[:])
+
+		tokenRepo.On("ConsumeByTokenHash", ctx, domain.TokenPurposeEmailVerification, tokenHash, mock.AnythingOfType("time.Time")).Return(&domain.AuthToken{
+			ID:        uuid.New(),
+			UserID:    userID,
+			Purpose:   domain.TokenPurposeEmailVerification,
+			TokenHash: tokenHash,
+			ExpiresAt: time.Now().UTC().Add(time.Hour),
+		}, nil).Once()
+		userRepo.On("GetByID", ctx, userID).Return(user, nil).Once()
+		userRepo.On("Update", ctx, mock.MatchedBy(func(u *domain.User) bool {
+			return u.ID == userID && u.EmailVerified
+		})).Return(nil).Once()
+
+		dto, err := service.VerifyEmail(ctx, ports.VerifyEmailInput{Token: rawToken})
+		require.NoError(t, err)
+		assert.True(t, dto.EmailVerified)
+
+		// Token ya usado -> ErrTokenAlreadyUsed
+		tokenRepo.On("ConsumeByTokenHash", ctx, domain.TokenPurposeEmailVerification, tokenHash, mock.AnythingOfType("time.Time")).Return(nil, domain.ErrTokenAlreadyUsed).Once()
+		_, err = service.VerifyEmail(ctx, ports.VerifyEmailInput{Token: rawToken})
+		assert.ErrorIs(t, err, domain.ErrTokenAlreadyUsed)
+
+		// Token expirado -> ErrActionTokenExpired
+		expiredSum := sha256.Sum256([]byte("expired-raw"))
+		tokenRepo.On("ConsumeByTokenHash", ctx, domain.TokenPurposeEmailVerification, hex.EncodeToString(expiredSum[:]), mock.AnythingOfType("time.Time")).Return(nil, domain.ErrTokenExpired).Once()
+		_, err = service.VerifyEmail(ctx, ports.VerifyEmailInput{Token: "expired-raw"})
+		assert.ErrorIs(t, err, domain.ErrActionTokenExpired)
+	})
+
+	t.Run("ForgotPassword anti-enumeración y ResetPassword revoca sesiones activas", func(t *testing.T) {
+		userRepo := new(MockUserRepository)
+		sessionRepo := new(MockSessionRepository)
+		tokenRepo := new(MockAuthTokenRepository)
+		emailSender := new(MockEmailSender)
+		hasher := new(MockPasswordHasher)
+
+		service := services.NewAuthServiceWithOptions(
+			userRepo,
+			sessionRepo,
+			nil,
+			nil,
+			services.WithAuthTokenRepository(tokenRepo),
+			services.WithEmailSender(emailSender),
+			services.WithPasswordHasher(hasher),
+		)
+
+		// Correo inexistente -> retorna nil sin crear token ni enviar email
+		userRepo.On("GetByEmail", ctx, "unknown@example.com").Return(nil, domain.ErrUserNotFound).Once()
+		err := service.ForgotPassword(ctx, ports.ForgotPasswordInput{Email: "unknown@example.com"})
+		require.NoError(t, err)
+		emailSender.AssertNotCalled(t, "SendPasswordResetEmail", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+
+		// ResetPassword válido actualiza contraseña y revoca sesiones del usuario
+		userID := uuid.New()
+		user := domain.NewUser(userID, "reset@example.com", "Luis", "Díaz", "", domain.ProviderEmail, userID.String())
+		rawReset := "reset-raw-123"
+		sum := sha256.Sum256([]byte(rawReset))
+		resetHash := hex.EncodeToString(sum[:])
+
+		hasher.On("Hash", "NuevaClaveSegura1!").Return("$2a$12$newhash", nil).Once()
+		tokenRepo.On("ConsumeByTokenHash", ctx, domain.TokenPurposePasswordReset, resetHash, mock.AnythingOfType("time.Time")).Return(&domain.AuthToken{
+			ID:        uuid.New(),
+			UserID:    userID,
+			Purpose:   domain.TokenPurposePasswordReset,
+			TokenHash: resetHash,
+			ExpiresAt: time.Now().UTC().Add(15 * time.Minute),
+		}, nil).Once()
+		userRepo.On("GetByID", ctx, userID).Return(user, nil).Once()
+		userRepo.On("Update", ctx, mock.MatchedBy(func(u *domain.User) bool {
+			return u.ID == userID && u.PasswordHash == "$2a$12$newhash"
+		})).Return(nil).Once()
+		sessionRepo.On("DeleteByUserID", ctx, userID).Return(nil).Once()
+
+		err = service.ResetPassword(ctx, ports.ResetPasswordInput{
+			Token:       rawReset,
+			NewPassword: "NuevaClaveSegura1!",
+		})
+		require.NoError(t, err)
+		sessionRepo.AssertExpectations(t)
+	})
+
+	t.Run("ChangePassword valida clave actual y bloquea reutilización", func(t *testing.T) {
+		userRepo := new(MockUserRepository)
+		sessionRepo := new(MockSessionRepository)
+		hasher := new(MockPasswordHasher)
+
+		service := services.NewAuthServiceWithOptions(
+			userRepo,
+			sessionRepo,
+			nil,
+			nil,
+			services.WithPasswordHasher(hasher),
+		)
+
+		userID := uuid.New()
+		user := domain.NewUser(userID, "change@example.com", "Mara", "Sol", "", domain.ProviderEmail, userID.String())
+		user.PasswordHash = "$2a$12$currenthash"
+
+		userRepo.On("GetByID", ctx, userID).Return(user, nil).Times(3)
+		hasher.On("Compare", "$2a$12$currenthash", "WrongCurrent!").Return(domain.ErrInvalidCredentials).Once()
+		err := service.ChangePassword(ctx, ports.ChangePasswordInput{
+			UserID:          userID,
+			CurrentPassword: "WrongCurrent!",
+			NewPassword:     "NewPass999!",
+		})
+		assert.ErrorIs(t, err, domain.ErrCurrentPasswordInvalid)
+
+		hasher.On("Compare", "$2a$12$currenthash", "Current123!").Return(nil).Twice()
+		err = service.ChangePassword(ctx, ports.ChangePasswordInput{
+			UserID:          userID,
+			CurrentPassword: "Current123!",
+			NewPassword:     "Current123!",
+		})
+		assert.ErrorIs(t, err, domain.ErrSamePassword)
+
+		hasher.On("Hash", "BrandNewPass99!").Return("$2a$12$updatedhash", nil).Once()
+		userRepo.On("Update", ctx, mock.MatchedBy(func(u *domain.User) bool {
+			return u.PasswordHash == "$2a$12$updatedhash"
+		})).Return(nil).Once()
+		err = service.ChangePassword(ctx, ports.ChangePasswordInput{
+			UserID:          userID,
+			CurrentPassword: "Current123!",
+			NewPassword:     "BrandNewPass99!",
+		})
+		require.NoError(t, err)
 	})
 }

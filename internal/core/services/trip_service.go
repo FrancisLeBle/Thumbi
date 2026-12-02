@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -22,6 +23,7 @@ type TripService struct {
 	bookingRepo       ports.BookingRepository
 	escrowRepo        ports.EscrowRepository
 	pricingConfigRepo ports.PricingConfigRepository
+	txManager         ports.TransactionManager
 	clock             func() time.Time
 }
 
@@ -54,17 +56,26 @@ func NewTripService(
 			svc.escrowRepo = r
 		case ports.PricingConfigRepository:
 			svc.pricingConfigRepo = r
+		case ports.TransactionManager:
+			svc.txManager = r
 		}
 	}
 
 	return svc
 }
 
+func (s *TripService) runInTx(ctx context.Context, fn func(txCtx context.Context) error) error {
+	if s.txManager != nil {
+		return s.txManager.WithinTransaction(ctx, fn)
+	}
+	return fn(ctx)
+}
+
 // CreateTrip publica un nuevo viaje en ruta verificando el rol de conductor y el tope de Cap Pricing
 func (s *TripService) CreateTrip(ctx context.Context, input ports.CreateTripInput) (*ports.TripDTO, error) {
 	now := s.clock().UTC()
 
-	// 1. Validar que el usuario exista y tenga el rol de conductor activo y verificado (RF-01)
+	// 1. Validar que el usuario exista y tenga el rol de conductor activo, KYC aprobado y teléfono válido (RF-01)
 	driver, err := s.userRepo.GetByID(ctx, input.DriverID)
 	if err != nil || driver == nil {
 		return nil, domain.ErrUserNotFound
@@ -72,20 +83,23 @@ func (s *TripService) CreateTrip(ctx context.Context, input ports.CreateTripInpu
 	if !driver.IsDriverActive {
 		return nil, domain.ErrDriverNotActive
 	}
+	if driver.KYCStatus != domain.KYCStatusApproved {
+		return nil, domain.ErrDriverKYCRequired
+	}
 	if strings.TrimSpace(driver.Phone) == "" || len(whatsapp.CleanPhoneNumber(driver.Phone)) < 7 {
 		return nil, domain.ErrDriverPhoneRequired
 	}
 
-	// 2. Validar que el vehículo exista, pertenezca al conductor y esté en estado APPROVED (RF-02)
+	// 2. Validar que el vehículo exista, pertenezca al conductor y esté aprobado y activo (RF-02)
 	vehicle, err := s.vehicleRepo.GetByID(ctx, input.VehicleID)
 	if err != nil || vehicle == nil {
 		return nil, domain.ErrVehicleNotFound
 	}
-	if vehicle.Status != domain.VehicleStatusApproved {
-		return nil, domain.ErrVehicleNotAvailable
-	}
 	if vehicle.UserID != input.DriverID {
 		return nil, domain.ErrUnauthorized
+	}
+	if !vehicle.IsReadyForPublishing() {
+		return nil, domain.ErrVehicleNotAvailable
 	}
 
 	// 3. Validar coordenadas de origen y destino
@@ -337,18 +351,16 @@ func (s *TripService) SearchTrips(ctx context.Context, query ports.SearchTripsQu
 		return nil, fmt.Errorf("error en la búsqueda geoespacial: %w", err)
 	}
 
-	// 5. Mapear resultados a DTOs de salida
+	// 5. Mapear resultados a DTOs de salida (enmascarando apellido y patente previo a la confirmación)
 	results := make([]ports.TripSearchResult, len(matchedRecords))
 	for i, r := range matchedRecords {
-		fullName := strings.TrimSpace(fmt.Sprintf("%s %s", r.DriverFirstName, r.DriverLastName))
 		results[i] = ports.TripSearchResult{
 			ID:                   r.Trip.ID,
 			DriverID:             r.Trip.DriverID,
-			DriverFullName:       fullName,
+			DriverFirstName:      strings.TrimSpace(r.DriverFirstName),
 			DriverAvatarURL:      r.DriverAvatarURL,
 			VehicleBrand:         r.VehicleBrand,
 			VehicleModel:         r.VehicleModel,
-			VehiclePlate:         r.VehiclePlate,
 			OriginTitle:          r.Trip.OriginTitle,
 			DestinationTitle:     r.Trip.DestinationTitle,
 			DepartureTime:        r.Trip.DepartureTime.Format(time.RFC3339),
@@ -369,7 +381,7 @@ func (s *TripService) SearchTrips(ctx context.Context, query ports.SearchTripsQu
 	return results, nil
 }
 
-// GetTripByID obtiene el detalle integral del viaje y el desglose de costos
+// GetTripByID obtiene el detalle integral del viaje y el desglose de costos con perfil público enmascarado
 func (s *TripService) GetTripByID(ctx context.Context, tripID uuid.UUID) (*ports.TripDetailDTO, error) {
 	if tripID == uuid.Nil {
 		return nil, domain.ErrTripNotFound
@@ -379,17 +391,51 @@ func (s *TripService) GetTripByID(ctx context.Context, tripID uuid.UUID) (*ports
 		return nil, domain.ErrTripNotFound
 	}
 
-	driver, _ := s.userRepo.GetByID(ctx, trip.DriverID)
-	vehicle, _ := s.vehicleRepo.GetByID(ctx, trip.VehicleID)
+	var driver *domain.User
+	if s.userRepo != nil {
+		driver, _ = s.userRepo.GetByID(ctx, trip.DriverID)
+	}
+	var vehicle *domain.Vehicle
+	if s.vehicleRepo != nil {
+		vehicle, _ = s.vehicleRepo.GetByID(ctx, trip.VehicleID)
+	}
 
 	costMatrix := domain.CalculateCapPrice(trip.EstimatedFuelCost, trip.EstimatedTollCost, trip.TotalSeatsOffered)
 
 	return &ports.TripDetailDTO{
 		Trip:       toTripDTO(trip),
-		Driver:     toUserDTO(driver),
-		Vehicle:    toVehicleDTO(vehicle),
+		Driver:     toPublicTripDriverDTO(driver),
+		Vehicle:    toPublicTripVehicleDTO(vehicle),
 		CostMatrix: costMatrix,
 	}, nil
+}
+
+func toPublicTripDriverDTO(u *domain.User) *ports.PublicTripDriverDTO {
+	if u == nil {
+		return nil
+	}
+	return &ports.PublicTripDriverDTO{
+		ID:          u.ID,
+		FirstName:   strings.TrimSpace(u.FirstName),
+		AvatarURL:   u.AvatarURL,
+		RatingAvg:   u.RatingAvg,
+		RatingCount: u.RatingCount,
+		IsVerified:  u.KYCStatus == domain.KYCStatusApproved,
+	}
+}
+
+func toPublicTripVehicleDTO(v *domain.Vehicle) *ports.PublicTripVehicleDTO {
+	if v == nil {
+		return nil
+	}
+	return &ports.PublicTripVehicleDTO{
+		ID:           v.ID,
+		Brand:        v.Brand,
+		Model:        v.Model,
+		Year:         v.Year,
+		Color:        v.Color,
+		SeatCapacity: v.SeatCapacity,
+	}
 }
 
 // CancelTrip cancela un viaje publicado si pertenece al conductor (RF-16)
@@ -440,35 +486,78 @@ func (s *TripService) CompleteTrip(ctx context.Context, tripID, driverID uuid.UU
 		return nil, err
 	}
 
-	if err := s.tripRepo.UpdateStatus(ctx, tripID, trip.Status); err != nil {
-		return nil, fmt.Errorf("error al actualizar estado del viaje a finalizado: %w", err)
-	}
+	// 4. Persistir transición del viaje, reservas confirmadas y liberación de Escrow atómicamente
+	err = s.runInTx(ctx, func(txCtx context.Context) error {
+		if err := s.tripRepo.UpdateStatus(txCtx, tripID, trip.Status); err != nil {
+			return fmt.Errorf("error al actualizar estado del viaje a finalizado: %w", err)
+		}
 
-	// 5. Gestionar reservas asociadas y liberación de fondos en custodia
-	if s.bookingRepo != nil {
-		bookings, err := s.bookingRepo.GetActiveBookingsByTrip(ctx, tripID)
-		if err == nil {
+		if s.bookingRepo != nil {
+			bookings, err := s.bookingRepo.GetActiveBookingsByTrip(txCtx, tripID)
+			if err != nil {
+				return fmt.Errorf("error consultando reservas activas del viaje: %w", err)
+			}
 			for _, booking := range bookings {
-				if booking.Status == domain.BookingStatusConfirmed {
-					// Actualizar estado de la reserva a COMPLETED
-					_ = booking.MarkCompleted(now)
-					_ = s.bookingRepo.UpdateStatus(ctx, booking.ID, domain.BookingStatusCompleted, nil)
+				if booking.Status != domain.BookingStatusConfirmed {
+					continue
+				}
+				if err := booking.MarkCompleted(now); err != nil {
+					return err
+				}
+				if err := s.bookingRepo.UpdateStatus(txCtx, booking.ID, domain.BookingStatusCompleted, nil); err != nil {
+					return fmt.Errorf("error marcando reserva %s como completada: %w", booking.ID, err)
+				}
 
-					// Liberación automática de fondos en custodia (HELD -> RELEASED)
-					if s.escrowRepo != nil {
-						escrow, err := s.escrowRepo.FindByBookingID(ctx, booking.ID)
-						if err == nil && escrow != nil && (escrow.Status == domain.EscrowStatusHeld || escrow.Status == domain.EscrowStatusDisputed) {
-							if err := escrow.Release(now); err == nil {
-								_ = s.escrowRepo.UpdateEscrowStatus(ctx, escrow.ID, domain.EscrowStatusReleased)
-							}
+				if s.escrowRepo != nil {
+					escrow, err := s.escrowRepo.FindByBookingID(txCtx, booking.ID)
+					if err != nil && !errors.Is(err, domain.ErrEscrowNotFound) {
+						return fmt.Errorf("error consultando custodia de reserva %s: %w", booking.ID, err)
+					}
+					if escrow != nil && (escrow.Status == domain.EscrowStatusHeld || escrow.Status == domain.EscrowStatusDisputed) {
+						if err := escrow.Release(now); err != nil {
+							return err
+						}
+						if err := s.escrowRepo.UpdateEscrowStatus(txCtx, escrow.ID, domain.EscrowStatusReleased); err != nil {
+							return fmt.Errorf("error liberando custodia de reserva %s: %w", booking.ID, err)
 						}
 					}
 				}
 			}
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	return toTripDTO(trip), nil
+}
+
+// GetDriverTrips retorna los viajes publicados por un conductor autenticado con paginación acotada
+func (s *TripService) GetDriverTrips(ctx context.Context, driverID uuid.UUID, limit, offset int) ([]*ports.TripDTO, error) {
+	if driverID == uuid.Nil {
+		return nil, domain.ErrUnauthorized
+	}
+
+	if limit <= 0 {
+		limit = 20
+	} else if limit > 100 {
+		limit = 100
+	}
+	if offset < 0 {
+		offset = 0
+	}
+
+	trips, err := s.tripRepo.FindByDriverID(ctx, driverID, limit, offset)
+	if err != nil {
+		return nil, fmt.Errorf("error al consultar viajes del conductor: %w", err)
+	}
+
+	out := make([]*ports.TripDTO, 0, len(trips))
+	for _, t := range trips {
+		out = append(out, toTripDTO(t))
+	}
+	return out, nil
 }
 
 func toTripDTO(t *domain.Trip) *ports.TripDTO {

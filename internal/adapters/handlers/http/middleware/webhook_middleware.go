@@ -6,6 +6,8 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
+	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -16,40 +18,44 @@ import (
 
 const (
 	// Encabezados estándar de webhook admitidos
-	HeaderWebhookSignature = "X-Webhook-Signature"
-	HeaderSignatureSHA256  = "X-Signature-SHA256"
-	HeaderWebhookSecret    = "X-Webhook-Secret"
+	HeaderWebhookSignature      = "X-Webhook-Signature"
+	HeaderSignatureSHA256       = "X-Signature-SHA256"
+	HeaderWebhookSecret         = "X-Webhook-Secret"
+	HeaderMercadoPagoSignature  = "x-signature"
+	HeaderMercadoPagoRequestID  = "x-request-id"
 )
 
 // WebhookAuthOptions opciones avanzadas de configuración para WebhookAuthMiddleware
 type WebhookAuthOptions struct {
 	Secret        string
+	ExtraSecrets  []string
 	AllowedIPs    []string
 	AllowLoopback bool
 }
 
-// WebhookAuthMiddleware protege los endpoints de callbacks y webhooks de revisión (ej. aprobación vehicular).
-// Valida:
-// 1. Firma HMAC-SHA256 del cuerpo de la solicitud en 'X-Webhook-Signature' o 'X-Signature-SHA256' (con o sin prefijo 'sha256=').
-// 2. Token secreto compartido en 'X-Webhook-Secret' o 'Authorization: Bearer <secret>'.
-// 3. Restricción opcional por lista blanca de IPs internas / redes confiables.
-//
-// Evita ataques de temporización utilizando comparaciones en tiempo constante (subtle.ConstantTimeCompare).
-// Falla inmediatamente al arrancar si el secreto está vacío (sin secretos de respaldo hardcodeados).
+// WebhookAuthMiddleware protege los endpoints de callbacks y webhooks de revisión o pasarela de pagos.
 func WebhookAuthMiddleware(secret string, allowedIPs ...string) gin.HandlerFunc {
-	if strings.TrimSpace(secret) == "" {
-		panic("error de seguridad crítico: WebhookAuthMiddleware requiere un WEBHOOK_SECRET no vacío")
+	return WebhookAuthMiddlewareWithOptions(WebhookAuthOptions{
+		Secret:     secret,
+		AllowedIPs: allowedIPs,
+	})
+}
+
+// WebhookAuthMiddlewareWithOptions valida webhooks firmados permitiendo múltiples secretos configurados (ej. WEBHOOK_SECRET y MERCADOPAGO_WEBHOOK_SECRET).
+func WebhookAuthMiddlewareWithOptions(opts WebhookAuthOptions) gin.HandlerFunc {
+	secrets := collectValidSecrets(opts.Secret, opts.ExtraSecrets...)
+	if len(secrets) == 0 {
+		panic("error de seguridad crítico: WebhookAuthMiddleware requiere al menos un secreto no vacío")
 	}
 
 	return func(c *gin.Context) {
 		// 1. Validación opcional por IP si se configuran redes o IPs permitidas
-		if len(allowedIPs) > 0 {
+		if len(opts.AllowedIPs) > 0 {
 			clientIP := c.ClientIP()
 			ipAllowed := false
 			parsedClientIP := net.ParseIP(clientIP)
 
-			for _, allowed := range allowedIPs {
-				// Chequeo si es CIDR
+			for _, allowed := range opts.AllowedIPs {
 				if strings.Contains(allowed, "/") {
 					_, ipNet, err := net.ParseCIDR(allowed)
 					if err == nil && parsedClientIP != nil && ipNet.Contains(parsedClientIP) {
@@ -71,14 +77,56 @@ func WebhookAuthMiddleware(secret string, allowedIPs ...string) gin.HandlerFunc 
 			}
 		}
 
-		// 2. Comprobar firma HMAC-SHA256 si está presente
+		// 2. Comprobar firma oficial de Mercado Pago ('x-signature: ts=...,v1=...') + 'x-request-id'
+		mpSigHeader := c.GetHeader(HeaderMercadoPagoSignature)
+		if mpSigHeader != "" {
+			bodyBytes, err := io.ReadAll(c.Request.Body)
+			if err != nil {
+				c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
+					"error": "error al leer el cuerpo de la solicitud para validar firma de Mercado Pago",
+					"code":  "INVALID_BODY",
+				})
+				return
+			}
+			c.Request.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
+
+			ts, v1, ok := parseMercadoPagoSignatureHeader(mpSigHeader)
+			if !ok {
+				c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
+					"error": "formato de firma x-signature de Mercado Pago inválido",
+					"code":  "INVALID_WEBHOOK_SIGNATURE",
+				})
+				return
+			}
+
+			dataID := extractMercadoPagoDataID(c, bodyBytes)
+			requestID := strings.TrimSpace(c.GetHeader(HeaderMercadoPagoRequestID))
+			manifest := buildMercadoPagoManifest(dataID, requestID, ts)
+
+			for _, s := range secrets {
+				expectedSigHex := ComputeWebhookSignature([]byte(manifest), s)
+				if subtle.ConstantTimeCompare([]byte(strings.ToLower(v1)), []byte(strings.ToLower(expectedSigHex))) == 1 {
+					c.Set("webhook_authenticated", true)
+					c.Set("webhook_auth_type", "mercadopago_hmac_sha256")
+					c.Next()
+					return
+				}
+			}
+
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
+				"error": "firma x-signature de Mercado Pago inválida",
+				"code":  "INVALID_WEBHOOK_SIGNATURE",
+			})
+			return
+		}
+
+		// 3. Comprobar firma HMAC-SHA256 genérica si está presente
 		sigHeader := c.GetHeader(HeaderWebhookSignature)
 		if sigHeader == "" {
 			sigHeader = c.GetHeader(HeaderSignatureSHA256)
 		}
 
 		if sigHeader != "" {
-			// Leer el cuerpo crudo de la petición para calcular el HMAC
 			bodyBytes, err := io.ReadAll(c.Request.Body)
 			if err != nil {
 				c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
@@ -87,31 +135,24 @@ func WebhookAuthMiddleware(secret string, allowedIPs ...string) gin.HandlerFunc 
 				})
 				return
 			}
-
-			// Restaurar el Request Body para que los siguientes handlers puedan bindear JSON
 			c.Request.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
 
-			// Quitar prefijo opcional 'sha256=' o 'sha256:'
 			cleanSig := strings.TrimSpace(sigHeader)
 			lowerSig := strings.ToLower(cleanSig)
-			if strings.HasPrefix(lowerSig, "sha256=") {
-				cleanSig = cleanSig[7:]
-			} else if strings.HasPrefix(lowerSig, "sha256:") {
+			if strings.HasPrefix(lowerSig, "sha256=") || strings.HasPrefix(lowerSig, "sha256:") {
 				cleanSig = cleanSig[7:]
 			}
 
-			// Calcular HMAC-SHA256 esperado sobre el payload crudo
-			expectedSigHex := ComputeWebhookSignature(bodyBytes, secret)
-
-			// Comparación en tiempo constante para mitigar ataques de temporización
-			if subtle.ConstantTimeCompare([]byte(strings.ToLower(cleanSig)), []byte(strings.ToLower(expectedSigHex))) == 1 {
-				c.Set("webhook_authenticated", true)
-				c.Set("webhook_auth_type", "hmac_sha256")
-				c.Next()
-				return
+			for _, s := range secrets {
+				expectedSigHex := ComputeWebhookSignature(bodyBytes, s)
+				if subtle.ConstantTimeCompare([]byte(strings.ToLower(cleanSig)), []byte(strings.ToLower(expectedSigHex))) == 1 {
+					c.Set("webhook_authenticated", true)
+					c.Set("webhook_auth_type", "hmac_sha256")
+					c.Next()
+					return
+				}
 			}
 
-			// Firma HMAC no coincide
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
 				"error": "firma HMAC del webhook inválida",
 				"code":  "INVALID_WEBHOOK_SIGNATURE",
@@ -119,14 +160,16 @@ func WebhookAuthMiddleware(secret string, allowedIPs ...string) gin.HandlerFunc 
 			return
 		}
 
-		// 3. Comprobar secreto compartido en encabezado 'X-Webhook-Secret'
+		// 4. Comprobar secreto compartido en encabezado 'X-Webhook-Secret'
 		secretHeader := c.GetHeader(HeaderWebhookSecret)
 		if secretHeader != "" {
-			if subtle.ConstantTimeCompare([]byte(secretHeader), []byte(secret)) == 1 {
-				c.Set("webhook_authenticated", true)
-				c.Set("webhook_auth_type", "shared_secret_header")
-				c.Next()
-				return
+			for _, s := range secrets {
+				if subtle.ConstantTimeCompare([]byte(secretHeader), []byte(s)) == 1 {
+					c.Set("webhook_authenticated", true)
+					c.Set("webhook_auth_type", "shared_secret_header")
+					c.Next()
+					return
+				}
 			}
 
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
@@ -136,27 +179,100 @@ func WebhookAuthMiddleware(secret string, allowedIPs ...string) gin.HandlerFunc 
 			return
 		}
 
-		// 4. Comprobar secreto en 'Authorization: Bearer <secret>' (para proveedores que usan autenticación Bearer)
+		// 5. Comprobar secreto en 'Authorization: Bearer <secret>'
 		authHeader := c.GetHeader("Authorization")
 		if authHeader != "" {
 			parts := strings.SplitN(authHeader, " ", 2)
 			if len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") {
 				token := strings.TrimSpace(parts[1])
-				if subtle.ConstantTimeCompare([]byte(token), []byte(secret)) == 1 {
-					c.Set("webhook_authenticated", true)
-					c.Set("webhook_auth_type", "bearer_secret")
-					c.Next()
-					return
+				for _, s := range secrets {
+					if subtle.ConstantTimeCompare([]byte(token), []byte(s)) == 1 {
+						c.Set("webhook_authenticated", true)
+						c.Set("webhook_auth_type", "bearer_secret")
+						c.Next()
+						return
+					}
 				}
 			}
 		}
 
-		// 5. Si no se presentó ni firma HMAC ni secreto compartido válido, rechazar la llamada anónima
+		// 6. Rechazar llamada anónima
 		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
-			"error": "autenticación requerida para el webhook: proporcione 'X-Webhook-Signature', 'X-Webhook-Secret' o 'Authorization: Bearer <secret>'",
+			"error": "autenticación requerida para el webhook: proporcione 'x-signature', 'X-Webhook-Signature', 'X-Webhook-Secret' o 'Authorization: Bearer <secret>'",
 			"code":  "UNAUTHORIZED_WEBHOOK",
 		})
 	}
+}
+
+func collectValidSecrets(primary string, extra ...string) []string {
+	seen := make(map[string]struct{})
+	out := make([]string, 0, 1+len(extra))
+	for _, candidate := range append([]string{primary}, extra...) {
+		trimmed := strings.TrimSpace(candidate)
+		if trimmed == "" {
+			continue
+		}
+		if _, exists := seen[trimmed]; exists {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	return out
+}
+
+func parseMercadoPagoSignatureHeader(header string) (ts, v1 string, ok bool) {
+	parts := strings.Split(header, ",")
+	for _, part := range parts {
+		kv := strings.SplitN(strings.TrimSpace(part), "=", 2)
+		if len(kv) != 2 {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(kv[0]))
+		val := strings.TrimSpace(kv[1])
+		switch key {
+		case "ts":
+			ts = val
+		case "v1":
+			v1 = val
+		}
+	}
+	return ts, v1, ts != "" && v1 != ""
+}
+
+func extractMercadoPagoDataID(c *gin.Context, bodyBytes []byte) string {
+	if q := strings.TrimSpace(c.Query("data.id")); q != "" {
+		return strings.ToLower(q)
+	}
+	if q := strings.TrimSpace(c.Query("id")); q != "" {
+		return strings.ToLower(q)
+	}
+	var payload struct {
+		Data *struct {
+			ID json.RawMessage `json:"id"`
+		} `json:"data"`
+	}
+	if len(bodyBytes) > 0 && json.Unmarshal(bodyBytes, &payload) == nil && payload.Data != nil && len(payload.Data.ID) > 0 {
+		raw := strings.Trim(strings.TrimSpace(string(payload.Data.ID)), `"`)
+		if raw != "" {
+			return strings.ToLower(raw)
+		}
+	}
+	return ""
+}
+
+func buildMercadoPagoManifest(dataID, requestID, ts string) string {
+	var b strings.Builder
+	if dataID != "" {
+		b.WriteString(fmt.Sprintf("id:%s;", dataID))
+	}
+	if requestID != "" {
+		b.WriteString(fmt.Sprintf("request-id:%s;", requestID))
+	}
+	if ts != "" {
+		b.WriteString(fmt.Sprintf("ts:%s;", ts))
+	}
+	return b.String()
 }
 
 // ComputeWebhookSignature genera la firma hexadecimal HMAC-SHA256 de un payload dado y secreto

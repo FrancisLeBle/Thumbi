@@ -25,17 +25,28 @@ services:
       - OSRM_BASE_URL=${OSRM_BASE_URL:-https://router.project-osrm.org}
       - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-}
       - APP_URL=${APP_URL:-}
+      - EMAIL_PROVIDER=${EMAIL_PROVIDER:-noop}
+      - EMAIL_FROM_ADDRESS=${EMAIL_FROM_ADDRESS:-no-reply@thumbi.app}
+      - EMAIL_FROM_NAME=${EMAIL_FROM_NAME:-Thumbi}
+      - EMAIL_API_KEY=${EMAIL_API_KEY:-}
+      - STORAGE_PROVIDER=${STORAGE_PROVIDER:-local}
+      - STORAGE_LOCAL_DIR=${STORAGE_LOCAL_DIR:-/app/storage/documents}
+      - PAYMENT_PROVIDER=${PAYMENT_PROVIDER:-mock}
+      - MERCADOPAGO_ACCESS_TOKEN=${MERCADOPAGO_ACCESS_TOKEN:-}
+      - MERCADOPAGO_WEBHOOK_SECRET=${MERCADOPAGO_WEBHOOK_SECRET:-}
+      - MERCADOPAGO_SANDBOX=${MERCADOPAGO_SANDBOX:-true}
+      - API_PUBLIC_URL=${API_PUBLIC_URL:-}
     depends_on:
       postgres:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
     healthcheck:
-      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8080/health"]
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://127.0.0.1:${PORT:-8080}/ready || exit 1"]
       interval: 10s
       timeout: 5s
       retries: 3
-      start_period: 5s
+      start_period: 10s
     networks:
       - thumbi-network
     restart: unless-stopped
